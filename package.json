@@ -2,7 +2,7 @@
   "name": "svusd-arb-bot",
   "version": "0.1.0",
   "private": true,
-  "description": "sVUSD arbitrage bot: trade sVUSD between its value and its DEX price, in one flash-loan transaction.",
+  "description": "Vetro arbitrage bot: trade a staked token (sVUSD) between its value and its DEX price, in one flash-loan transaction.",
   "type": "module",
   "scripts": {
     "build": "tsc",

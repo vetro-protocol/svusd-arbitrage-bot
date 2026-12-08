@@ -26,20 +26,13 @@ import {privateKeyToAccount} from "viem/accounts";
 import {mainnet} from "viem/chains";
 import {Arbitrage} from "../src/arbitrage.js";
 import type {Config} from "../src/config.js";
-import {
-  CRVUSD_ADDRESS,
-  GATEWAY_ADDRESS,
-  SVUSD_ADDRESS,
-  USDC_ADDRESS,
-  USDC_DECIMALS,
-} from "../src/constants.js";
 import {CurveQuoter} from "../src/curve.js";
 import {Executor, type TxPlan} from "../src/executor.js";
 import {Gateway} from "../src/gateway.js";
 import {Jobs} from "../src/jobs.js";
 import {Monitor} from "../src/monitor.js";
+import {SVUSD_PRODUCT as product} from "../src/products.js";
 import {SwapRouter} from "../src/router.js";
-import {BUY_ROUTE} from "../src/routes.js";
 import {StakingVault} from "../src/stakingVault.js";
 import type {Direction} from "../src/types.js";
 
@@ -50,6 +43,7 @@ const OWNER_KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f
 const KEEPER_KEY = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d" as const;
 const BENEFICIARY: Address = "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC";
 
+const MORPHO: Address = "0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb";
 const GOVERNOR: Address = "0x6649Ddb5c7e52348b73c8bBdD2A1cbA630b7AaEA";
 const MIN_PROFIT_BPS = 30n;
 /** Size of the pool trade that moves the sVUSD price. */
@@ -91,9 +85,9 @@ async function mined(hash: Hash) {
   return receipt;
 }
 
-function usdcOf(holder: Address): Promise<bigint> {
+function underlyingOf(holder: Address): Promise<bigint> {
   return publicClient.readContract({
-    address: USDC_ADDRESS,
+    address: product.underlying.address,
     abi: ABI,
     functionName: "balanceOf",
     args: [holder],
@@ -126,7 +120,7 @@ async function deploy(): Promise<Address> {
   const hash = await ownerWallet.deployContract({
     abi: artifact.abi as Abi,
     bytecode: artifact.bytecode.object as `0x${string}`,
-    args: [BENEFICIARY, keeper.address, owner.address, MIN_PROFIT_BPS],
+    args: [product.stakingVault, MORPHO, BENEFICIARY, keeper.address, owner.address, MIN_PROFIT_BPS],
   });
   const {contractAddress} = await mined(hash);
   if (!contractAddress) throw new Error("deploy: no contract address in receipt");
@@ -138,7 +132,7 @@ async function whitelist(account: Address): Promise<void> {
   await testClient.setBalance({address: GOVERNOR, value: parseEther("1")});
   await mined(
     await governorWallet.writeContract({
-      address: SVUSD_ADDRESS,
+      address: product.stakingVault,
       abi: ABI,
       functionName: "updateInstantWithdrawWhitelist",
       args: [account, true],
@@ -146,7 +140,7 @@ async function whitelist(account: Address): Promise<void> {
   );
   await mined(
     await governorWallet.writeContract({
-      address: GATEWAY_ADDRESS,
+      address: product.gateway,
       abi: ABI,
       functionName: "addToInstantRedeemWhitelist",
       args: [account],
@@ -162,7 +156,7 @@ const vyperKey = (slot: bigint) =>
 
 /** Give the owner `amount` of a token from nowhere and swap it in the sVUSD pool, to move the price. */
 async function swapInPool(token: Address, balanceKey: Hash, i: number, j: number, amount: bigint) {
-  const {pool} = BUY_ROUTE.hops[1];
+  const {pool} = product.buyHops[product.buyHops.length - 1];
   await testClient.setStorageAt({
     address: token,
     index: balanceKey,
@@ -187,7 +181,7 @@ async function swapInPool(token: Address, balanceKey: Hash, i: number, j: number
 }
 
 async function main() {
-  console.log(`sVUSD arb rehearsal on anvil fork (${RPC})`);
+  console.log(`${product.name} arb rehearsal on anvil fork (${RPC})`);
 
   section("deploy");
   const arbAddress = await deploy();
@@ -211,35 +205,36 @@ async function main() {
 
   const cfg = makeConfig({arbitrageAddress: arbAddress});
   const router = new SwapRouter(new CurveQuoter(publicClient), [], cfg.slippageBps);
-  const vault = new StakingVault(SVUSD_ADDRESS, publicClient);
-  const gateway = new Gateway(GATEWAY_ADDRESS, publicClient);
-  const monitor = new Monitor(cfg, router, vault, gateway, publicClient);
-  const jobs = new Jobs(cfg, arb, new Executor(cfg, publicClient, keeper), monitor);
-  const {i: crvUsdIndex, j: svusdIndex} = BUY_ROUTE.hops[1];
+  const vault = new StakingVault(product.stakingVault, publicClient);
+  const gateway = new Gateway(product.gateway, publicClient);
+  const monitor = new Monitor(cfg, product, router, vault, gateway, publicClient);
+  const jobs = new Jobs(cfg, product, arb, new Executor(cfg, publicClient, keeper), monitor);
+  const [{tokenOut: crvUsd}, {i: crvUsdIndex, j: svusdIndex}] = product.buyHops;
 
   /** Find the best trade and let the bot execute it. Returns the profit. */
   const trade = async (direction: Direction): Promise<bigint> => {
-    const before = await usdcOf(BENEFICIARY);
+    const before = await underlyingOf(BENEFICIARY);
     const opps = await monitor.scan(Number(MIN_PROFIT_BPS), 0n);
     check(`${direction} found`, opps[0]?.profitable && opps[0].direction === direction, `${opps[0]?.grossSpreadBps} bps`);
     await jobs.execute(opps, Number(MIN_PROFIT_BPS), 0n);
-    return (await usdcOf(BENEFICIARY)) - before;
+    return (await underlyingOf(BENEFICIARY)) - before;
   };
   const checkProfit = async (profit: bigint) => {
-    check("profit sent to beneficiary", profit > 0n, `${formatUnits(profit, USDC_DECIMALS)} USDC`);
-    check("contract holds no USDC", (await usdcOf(arbAddress)) === 0n);
+    const {decimals, symbol} = product.underlying;
+    check("profit sent to beneficiary", profit > 0n, `${formatUnits(profit, decimals)} ${symbol}`);
+    check("contract holds no underlying", (await underlyingOf(arbAddress)) === 0n);
     const {transactions} = await publicClient.getBlock();
     const {gasUsed} = await publicClient.getTransactionReceipt({hash: transactions[0]});
     console.log(`  gas used: ${gasUsed}`);
   };
 
   section("mint and sell (no whitelist)");
-  await swapInPool(CRVUSD_ADDRESS, vyperKey(CRVUSD_BALANCES_SLOT), crvUsdIndex, svusdIndex, PRICE_PUSH);
+  await swapInPool(crvUsd, vyperKey(CRVUSD_BALANCES_SLOT), crvUsdIndex, svusdIndex, PRICE_PUSH);
   await checkProfit(await trade("mintAndSell"));
 
   section("buy and redeem");
   await swapInPool(
-    SVUSD_ADDRESS,
+    product.stakingVault,
     solidityKey(SVUSD_BALANCES_SLOT),
     svusdIndex,
     crvUsdIndex,

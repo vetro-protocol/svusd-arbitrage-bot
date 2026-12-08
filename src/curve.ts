@@ -1,5 +1,5 @@
 import {type PublicClient, parseAbi} from "viem";
-import type {CurveHop} from "./routes.js";
+import type {CurveHop} from "./products.js";
 
 const POOL_ABI = parseAbi([
   "function get_dy(int128 i, int128 j, uint256 dx) view returns (uint256)",

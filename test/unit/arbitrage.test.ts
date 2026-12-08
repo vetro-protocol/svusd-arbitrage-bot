@@ -60,11 +60,11 @@ describe("Arbitrage reads", () => {
 describe("Arbitrage writes", () => {
   it.each(DIRECTIONS)("execute(%s).simulate calls that contract function", async (direction) => {
     const {arb, simulateContract} = arbWith();
-    await arb.execute(direction, 1_000n, SWAP, 5n).simulate();
+    await arb.execute(direction, RECEIVER, 1_000n, SWAP, 5n).simulate();
     expect(simulateContract).toHaveBeenCalledWith(
       expect.objectContaining({
         functionName: direction,
-        args: [1_000n, SWAP, 5n],
+        args: [RECEIVER, 1_000n, SWAP, 5n],
         account: {address: KEEPER},
       }),
     );
@@ -75,13 +75,13 @@ describe("Arbitrage writes", () => {
       hasWallet: true,
       simulateReturn: {request: {tag: "built"}},
     });
-    expect(await arb.execute("buyAndRedeem", 1_000n, SWAP, 5n).send()).toBe("0xhash");
+    expect(await arb.execute("buyAndRedeem", RECEIVER, 1_000n, SWAP, 5n).send()).toBe("0xhash");
     expect(writeContract).toHaveBeenCalledWith({tag: "built"});
   });
 
   it("send refuses without a wallet client (read-only mode)", async () => {
     const {arb} = arbWith({hasWallet: false});
-    await expect(arb.execute("buyAndRedeem", 1_000n, SWAP, 5n).send()).rejects.toThrow(
+    await expect(arb.execute("buyAndRedeem", RECEIVER, 1_000n, SWAP, 5n).send()).rejects.toThrow(
       "no wallet client",
     );
   });
@@ -92,7 +92,7 @@ describe("Arbitrage writes", () => {
       gasEstimate: 100_000n,
       simulateReturn: {request: {tag: "built"}},
     });
-    const plan = arb.execute("buyAndRedeem", 1_000n, SWAP, 5n);
+    const plan = arb.execute("buyAndRedeem", RECEIVER, 1_000n, SWAP, 5n);
     await plan.simulate();
     await plan.send();
 
@@ -107,7 +107,7 @@ describe("Arbitrage writes", () => {
 
   it("omits the gas limit in read-only mode rather than estimating", async () => {
     const {arb, simulateContract, estimateContractGas} = arbWith({hasWallet: false});
-    await arb.execute("buyAndRedeem", 1_000n, SWAP, 5n).simulate();
+    await arb.execute("buyAndRedeem", RECEIVER, 1_000n, SWAP, 5n).simulate();
     expect(estimateContractGas).not.toHaveBeenCalled();
     expect(simulateContract).toHaveBeenCalledWith(expect.objectContaining({gas: undefined}));
   });

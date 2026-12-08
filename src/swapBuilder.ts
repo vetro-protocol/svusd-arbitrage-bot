@@ -7,7 +7,7 @@ import {
   zeroAddress,
 } from "viem";
 import {CURVE_ROUTER} from "./constants.js";
-import type {SwapRoute} from "./routes.js";
+import type {SwapRoute} from "./products.js";
 
 // The contract approves `approveTarget` and calls `target` with opaque bytes, so both
 // point at the Curve router and `_receiver` is the arbitrage contract, where it measures

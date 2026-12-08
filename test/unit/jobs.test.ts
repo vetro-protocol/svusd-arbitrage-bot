@@ -5,6 +5,7 @@ import type {Arbitrage} from "../../src/arbitrage.js";
 import type {Executor} from "../../src/executor.js";
 import {Jobs} from "../../src/jobs.js";
 import type {Monitor} from "../../src/monitor.js";
+import {SVUSD_PRODUCT} from "../../src/products.js";
 import type {Opportunity} from "../../src/types.js";
 import {ARB, makeConfig, RECEIVER} from "./helpers.js";
 
@@ -43,6 +44,7 @@ function harness(opts: {fresh?: Opportunity | null; canExecute?: boolean} = {}) 
   };
   const jobs = new Jobs(
     makeConfig({slippageBps: 50}),
+    SVUSD_PRODUCT,
     arb as unknown as Arbitrage,
     executor as unknown as Executor,
     monitor as unknown as Monitor,
@@ -60,6 +62,7 @@ describe("Jobs.execute", () => {
     expect(fresh.plan.build).toHaveBeenCalledWith(955_200n, ARB); // 960_000 - 50 bps
     expect(arb.execute).toHaveBeenCalledWith(
       "mintAndSell",
+      SVUSD_PRODUCT.underlying.address,
       1_000_000_000n,
       SWAP,
       9_950_000n, // 10_000_000 - 50 bps

@@ -1,15 +1,16 @@
 import {formatUnits} from "viem";
 import type {Arbitrage} from "./arbitrage.js";
 import type {Config} from "./config.js";
-import {USDC_DECIMALS} from "./constants.js";
 import type {Executor} from "./executor.js";
 import type {Monitor} from "./monitor.js";
+import type {Product} from "./products.js";
 import type {Opportunity} from "./types.js";
 
 /** The keeper job. Stateless: it acts on this tick's quotes, and the executor owns the safety gates. */
 export class Jobs {
   constructor(
     private config: Config,
+    private product: Product,
     private arb: Arbitrage,
     private executor: Executor,
     private monitor: Monitor,
@@ -39,10 +40,11 @@ export class Jobs {
     const minAmountOut = (fresh.plan.amountOut * tolerance) / 10_000n;
     const minProfit = (fresh.grossProfit * tolerance) / 10_000n;
 
+    const {address, symbol, decimals} = this.product.underlying;
     const swap = await fresh.plan.build(minAmountOut, this.arb.address);
-    const tx = this.arb.execute(fresh.direction, fresh.amountIn, swap, minProfit);
+    const tx = this.arb.execute(fresh.direction, address, fresh.amountIn, swap, minProfit);
     await this.executor.run({
-      label: `${fresh.direction} ${formatUnits(fresh.amountIn, USDC_DECIMALS)} USDC via ${fresh.plan.venue}`,
+      label: `${fresh.direction} ${formatUnits(fresh.amountIn, decimals)} ${symbol} via ${fresh.plan.venue}`,
       simulate: tx.simulate,
       send: tx.send,
     });

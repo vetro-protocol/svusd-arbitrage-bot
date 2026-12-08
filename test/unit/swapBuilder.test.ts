@@ -2,16 +2,16 @@
 
 import {decodeFunctionData, zeroAddress} from "viem";
 import {describe, expect, it} from "vitest";
-import {CURVE_ROUTER, SVUSD_ADDRESS, USDC_ADDRESS} from "../../src/constants.js";
-import {BUY_ROUTE} from "../../src/routes.js";
+import {CURVE_ROUTER} from "../../src/constants.js";
+import {buyRoute, SVUSD_PRODUCT} from "../../src/products.js";
 import {buildCurveSwap, ROUTER_ABI} from "../../src/swapBuilder.js";
 import {RECEIVER} from "./helpers.js";
 
-const {hops} = BUY_ROUTE;
+const {underlying, buyHops: hops, stakingVault} = SVUSD_PRODUCT;
 
 function build(over: {amountIn?: bigint; minAmountOut?: bigint} = {}) {
   return buildCurveSwap({
-    route: BUY_ROUTE,
+    route: buyRoute(SVUSD_PRODUCT),
     amountIn: 1_000n,
     minAmountOut: 950n,
     receiver: RECEIVER,
@@ -30,11 +30,11 @@ describe("buildCurveSwap", () => {
   it("encodes exchange() with the zero-padded route", () => {
     const {args} = decodeFunctionData({abi: ROUTER_ABI, data: build().swapCalldata});
     expect(args[0]).toEqual([
-      USDC_ADDRESS,
+      underlying.address,
       hops[0].pool,
       hops[0].tokenOut,
       hops[1].pool,
-      SVUSD_ADDRESS,
+      stakingVault,
       ...Array(6).fill(zeroAddress),
     ]);
     expect(args[1]).toEqual([

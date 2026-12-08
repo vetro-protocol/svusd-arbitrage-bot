@@ -1,18 +1,18 @@
 import type {SwapPlan} from "./router.js";
 
 /**
- * Named after the contract functions. Buy and redeem when sVUSD trades below its value;
+ * Named after the contract functions. Buy and redeem when the staked token trades below its value;
  * mint and sell when it trades above.
  */
 export const DIRECTIONS = ["buyAndRedeem", "mintAndSell"] as const;
 export type Direction = (typeof DIRECTIONS)[number];
 
-/** One simulated atomic trade. All amounts are USDC base units. */
+/** One simulated atomic trade. All amounts are underlying base units. */
 export interface Opportunity {
   direction: Direction;
   /** Flash loan size. */
   amountIn: bigint;
-  /** USDC at the end of the trade, with price impact and fees included. */
+  /** Underlying at the end of the trade, with price impact and fees included. */
   amountOut: bigint;
   grossProfit: bigint;
   /** Gross profit in bps of size (display only). */

@@ -1,7 +1,7 @@
-# sVUSD Arbitrage Bot
+# Vetro Arbitrage Bot
 
-A keeper bot that arbitrages **sVUSD** between its value and its Curve price,
-in one transaction. A flash loan of **USDC** pays for the trade, so the bot needs no
+A keeper bot that arbitrages a Vetro staked token (**sVUSD**) between its value and its Curve price,
+in one transaction. A flash loan of the underlying (**USDC**) pays for the trade, so the bot needs no
 reserves. If the trade does not make a profit, the transaction reverts.
 
 ## How it works
@@ -23,17 +23,24 @@ tick, the bot quotes both directions:
 
 ## Contract
 
-[`Arbitrage`](contracts/Arbitrage.sol) is immutable.
+[`Arbitrage`](contracts/Arbitrage.sol) is generic: it works with any Vetro staking vault (for example
+svetBTC). Deploy one instance for each vault. It is immutable.
 
 - **Keeper:** can only trade. Each trade must make at least `minProfitBps`.
 - **Owner:** controls keepers, beneficiary, `minProfitBps` and `sweep`.
-- **Swaps** are calldata that the keeper supplies. They cannot target the vault, VUSD, USDC, the
-  Gateway, Morpho or the contract itself.
+- **Swaps** are calldata that the keeper supplies. They cannot target the vault, the pegged token, the
+  underlying, the Gateway, Morpho or the contract itself.
 
 **Risk to know:** the contract can skip the vault cooldown. A stolen keeper key can use a hostile swap
 target to sell its own sVUSD to the contract, and so skip the cooldown too. It must pay at least
 `minProfitBps` each time, so keep `minProfitBps > 0`. To stop it, remove the keeper or the whitelist
 entries.
+
+## Add a product
+
+1. Deploy an `Arbitrage` instance for the vault and whitelist it (see [DEPLOY.md](DEPLOY.md)).
+2. Add a `Product` to [`src/products.ts`](src/products.ts): addresses, decimals, route, price feed and sizes.
+3. Select the product in [`src/index.ts`](src/index.ts).
 
 ## Quick start (dry-run monitor)
 
@@ -54,7 +61,7 @@ bot against an anvil fork.
 [`render.yaml`](render.yaml) is a one-service blueprint: a single `web` instance
 that runs the poll loop and serves `GET /status` for the health check.
 
-- **One instance, always.** The bot signs from a single EOA, so `numInstances` is
+- **One instance for each keeper EOA.** The bot signs from a single EOA, so `numInstances` is
   pinned to `1` and must stay there; a second instance would double-broadcast on
   the same nonce.
 - **Health check.** `/status` returns `200` with a JSON snapshot (mode, tick count,

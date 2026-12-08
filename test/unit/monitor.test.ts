@@ -2,14 +2,13 @@
 
 import {afterEach, describe, expect, it, vi} from "vitest";
 import type {Config} from "../../src/config.js";
-import {PROBE_AMOUNTS, USDC_ADDRESS} from "../../src/constants.js";
 import type {Gateway} from "../../src/gateway.js";
 import {Monitor} from "../../src/monitor.js";
+import {type Product, SVUSD_PRODUCT, sellRoute} from "../../src/products.js";
 import type {SwapRouter} from "../../src/router.js";
-import {SELL_ROUTE} from "../../src/routes.js";
 import type {StakingVault} from "../../src/stakingVault.js";
 import type {Opportunity} from "../../src/types.js";
-import {ARB, fakePublicClient, makeConfig} from "./helpers.js";
+import {ARB, BTC_PRODUCT, fakePublicClient, makeConfig} from "./helpers.js";
 
 const USDC = 10n ** 6n;
 const GWEI = 10n ** 9n;
@@ -23,6 +22,7 @@ function monitorWith(
     vaultInstant?: boolean;
     gatewayInstant?: boolean;
     config?: Partial<Config>;
+    product?: Product;
     client?: ReturnType<typeof fakePublicClient>;
   } = {},
 ) {
@@ -40,6 +40,7 @@ function monitorWith(
   };
   const monitor = new Monitor(
     makeConfig(opts.config),
+    opts.product ?? SVUSD_PRODUCT,
     router as unknown as SwapRouter,
     vault as unknown as StakingVault,
     gateway as unknown as Gateway,
@@ -81,9 +82,9 @@ describe("Monitor.evaluate mintAndSell", () => {
     const {monitor, router, vault, gateway} = monitorWith();
     const o = await monitor.evaluate("mintAndSell", 900n, 30, 1n);
 
-    expect(gateway.previewDeposit).toHaveBeenCalledWith(USDC_ADDRESS, 900n);
+    expect(gateway.previewDeposit).toHaveBeenCalledWith(SVUSD_PRODUCT.underlying.address, 900n);
     expect(vault.previewDeposit).toHaveBeenCalledWith(1_000_000_000n);
-    expect(router.bestSwap).toHaveBeenCalledWith(SELL_ROUTE, 959_990_400n);
+    expect(router.bestSwap).toHaveBeenCalledWith(sellRoute(SVUSD_PRODUCT), 959_990_400n);
     expect(o).toMatchObject({direction: "mintAndSell", amountOut: 960n, grossProfit: 60n});
     expect(o?.netProfit).toBe(59n);
     expect(o?.profitable).toBe(true);
@@ -105,7 +106,7 @@ describe("Monitor.evaluate", () => {
     const {monitor, vault, gateway} = monitorWith({amountOut: 1_020n * USDC});
     await monitor.evaluate("buyAndRedeem", 1_000n * USDC, 30, 0n);
     expect(vault.previewRedeem).toHaveBeenCalledWith(960n);
-    expect(gateway.previewRedeem).toHaveBeenCalledWith(USDC_ADDRESS, 1_000n);
+    expect(gateway.previewRedeem).toHaveBeenCalledWith(SVUSD_PRODUCT.underlying.address, 1_000n);
   });
 
   it("computes gross and net profit", async () => {
@@ -144,19 +145,29 @@ describe("Monitor.evaluate", () => {
 describe("Monitor.currentGasCost", () => {
   const now = () => BigInt(Math.floor(Date.now() / 1000));
 
-  function gasCost(opts: {gasPrice?: bigint; ethPrice?: bigint; updatedAt?: bigint}) {
+  function gasCost(opts: {
+    gasPrice?: bigint;
+    ethPrice?: bigint;
+    updatedAt?: bigint;
+    product?: Product;
+  }) {
     const round = [1n, opts.ethPrice ?? 2_000n * 10n ** 8n, 0n, opts.updatedAt ?? now(), 1n];
     const client = fakePublicClient({
       estimateFeesPerGas: vi.fn().mockResolvedValue({maxFeePerGas: opts.gasPrice ?? GWEI}),
       readContract: vi.fn().mockResolvedValue(round),
     });
     const config = {gasUnits: 1_000_000};
-    return monitorWith({client, config}).monitor.currentGasCost();
+    return monitorWith({client, config, product: opts.product}).monitor.currentGasCost();
   }
 
-  it("prices gas in USDC", async () => {
+  it("prices gas in a 6-decimal underlying", async () => {
     // 1 gwei * 1M units = 0.001 ETH; at 2000 USD/ETH that is 2 USDC
     expect(await gasCost({})).toBe(2n * USDC);
+  });
+
+  it("prices gas in an 8-decimal underlying", async () => {
+    // 0.001 ETH at 0.03 BTC/ETH is 0.00003 BTC
+    expect(await gasCost({ethPrice: 3_000_000n, product: BTC_PRODUCT})).toBe(3_000n);
   });
 
   it("rounds up", async () => {
@@ -184,18 +195,18 @@ describe("Monitor.currentGasCost", () => {
 describe("Monitor.scan", () => {
   it("probes both directions, drops failed probes and sorts by net profit", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
-    const [ok, noRoute] = PROBE_AMOUNTS;
-    const {monitor} = monitorWith();
+    const product = {...SVUSD_PRODUCT, probeAmounts: [1n, 2n, 3n]};
+    const {monitor} = monitorWith({product});
     vi.spyOn(monitor, "evaluate").mockImplementation(async (direction, amountIn) => {
-      if (amountIn === noRoute) return null;
-      if (amountIn !== ok) throw new Error("quote failed");
+      if (amountIn === 2n) return null;
+      if (amountIn === 3n) throw new Error("quote failed");
       const netProfit = direction === "mintAndSell" ? 5n : 4n;
       return {direction, amountIn, netProfit} as Opportunity;
     });
     const out = await monitor.scan(30, 0n);
     expect(out.map((o) => [o.direction, o.amountIn])).toEqual([
-      ["mintAndSell", ok],
-      ["buyAndRedeem", ok],
+      ["mintAndSell", 1n],
+      ["buyAndRedeem", 1n],
     ]);
   });
 });

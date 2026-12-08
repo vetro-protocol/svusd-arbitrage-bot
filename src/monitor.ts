@@ -1,11 +1,10 @@
 import {type Address, formatUnits, type PublicClient, parseAbi} from "viem";
 import type {Config} from "./config.js";
-import {ETH_USD_FEED, PROBE_AMOUNTS, USDC_ADDRESS, USDC_DECIMALS} from "./constants.js";
 import {perGasWei} from "./gas.js";
 import type {Gateway} from "./gateway.js";
+import {buyRoute, type Product, sellRoute} from "./products.js";
 import {errorText} from "./redact.js";
 import type {SwapPlan, SwapRouter} from "./router.js";
-import {BUY_ROUTE, SELL_ROUTE} from "./routes.js";
 import type {StakingVault} from "./stakingVault.js";
 import {DIRECTIONS, type Direction, type Opportunity} from "./types.js";
 
@@ -36,6 +35,7 @@ const UNSOLD_SHARE_DIVISOR = 100_000n;
 export class Monitor {
   constructor(
     private config: Config,
+    private product: Product,
     private router: SwapRouter,
     private vault: StakingVault,
     private gateway: Gateway,
@@ -53,7 +53,7 @@ export class Monitor {
   }
 
   /**
-   * Live gas cost of a trade in USDC base units: `gasPrice * gasUnits * ETH price`. Returns
+   * Live gas cost of a trade in underlying base units: `gasPrice * gasUnits * ETH price`. Returns
    * null when it can't be priced safely, which pauses trades. No guessed static fallback.
    */
   async currentGasCost(): Promise<bigint | null> {
@@ -61,7 +61,7 @@ export class Monitor {
       const [gasPriceWei, round] = await Promise.all([
         perGasWei(this.publicClient),
         this.publicClient.readContract({
-          address: ETH_USD_FEED,
+          address: this.product.ethPriceFeed,
           abi: PRICE_FEED_ABI,
           functionName: "latestRoundData",
         }),
@@ -74,7 +74,8 @@ export class Monitor {
       if (ageS > MAX_PRICE_AGE_S) return null;
 
       const gasCostWei = gasPriceWei * BigInt(this.config.gasUnits);
-      const scale = 10n ** BigInt(ETH_DECIMALS + PRICE_FEED_DECIMALS - USDC_DECIMALS);
+      const scale =
+        10n ** BigInt(ETH_DECIMALS + PRICE_FEED_DECIMALS - this.product.underlying.decimals);
       return ceilDiv(gasCostWei * ethPrice, scale);
     } catch (e) {
       console.warn(`  gas/ETH price read failed, pausing trades: ${errorText(e)}`);
@@ -113,30 +114,30 @@ export class Monitor {
   }
 
   private async quoteBuyAndRedeem(amountIn: bigint): Promise<Quote | null> {
-    const plan = await this.router.bestSwap(BUY_ROUTE, amountIn);
+    const plan = await this.router.bestSwap(buyRoute(this.product), amountIn);
     if (!plan) return null;
     const pegged = await this.vault.previewRedeem(plan.amountOut);
-    const amountOut = await this.gateway.previewRedeem(USDC_ADDRESS, pegged);
+    const amountOut = await this.gateway.previewRedeem(this.product.underlying.address, pegged);
     return {plan, amountOut};
   }
 
   private async quoteMintAndSell(amountIn: bigint): Promise<Quote | null> {
-    const pegged = await this.gateway.previewDeposit(USDC_ADDRESS, amountIn);
+    const pegged = await this.gateway.previewDeposit(this.product.underlying.address, amountIn);
     const shares = await this.vault.previewDeposit(pegged);
     const sold = shares - ceilDiv(shares, UNSOLD_SHARE_DIVISOR);
-    const plan = await this.router.bestSwap(SELL_ROUTE, sold);
+    const plan = await this.router.bestSwap(sellRoute(this.product), sold);
     return plan && {plan, amountOut: plan.amountOut};
   }
 
   /** Evaluate every probe size in both directions. Highest net profit first. */
   async scan(minProfitBps: number, gasCost: bigint): Promise<Opportunity[]> {
     const probes = DIRECTIONS.flatMap((direction) =>
-      PROBE_AMOUNTS.map((amountIn) => ({direction, amountIn})),
+      this.product.probeAmounts.map((amountIn) => ({direction, amountIn})),
     );
     const results = await Promise.all(
       probes.map(({direction, amountIn}) =>
         this.evaluate(direction, amountIn, minProfitBps, gasCost).catch((e) => {
-          const size = formatUnits(amountIn, USDC_DECIMALS);
+          const size = formatUnits(amountIn, this.product.underlying.decimals);
           console.warn(`  probe ${direction} ${size}: quote failed: ${errorText(e)}`);
           return null;
         }),

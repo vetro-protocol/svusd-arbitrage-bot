@@ -4,9 +4,9 @@
 import type {PublicClient} from "viem";
 import {describe, expect, it, vi} from "vitest";
 import {CurveQuoter} from "../../src/curve.js";
-import {BUY_ROUTE} from "../../src/routes.js";
+import {SVUSD_PRODUCT} from "../../src/products.js";
 
-const HOPS = BUY_ROUTE.hops;
+const HOPS = SVUSD_PRODUCT.buyHops;
 
 function quoterWith(readContract: ReturnType<typeof vi.fn>) {
   return new CurveQuoter({readContract} as unknown as PublicClient);

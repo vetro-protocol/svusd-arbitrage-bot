@@ -5,41 +5,45 @@ import {mainnet} from "viem/chains";
 import {type AggregatorAdapter, LiFiAdapter, OneInchAdapter} from "./aggregators.js";
 import {Arbitrage} from "./arbitrage.js";
 import {loadConfig} from "./config.js";
-import {GATEWAY_ADDRESS, PROBE_AMOUNTS, SVUSD_ADDRESS, USDC_DECIMALS} from "./constants.js";
 import {CurveQuoter} from "./curve.js";
 import {Executor} from "./executor.js";
 import {Gateway} from "./gateway.js";
 import {Jobs} from "./jobs.js";
 import {Monitor} from "./monitor.js";
+import {SVUSD_PRODUCT} from "./products.js";
 import {errorText, registerSecrets} from "./redact.js";
 import {SwapRouter} from "./router.js";
 import {Health, startHealthServer} from "./server.js";
 import {StakingVault} from "./stakingVault.js";
 import type {Opportunity} from "./types.js";
 
+const product = SVUSD_PRODUCT;
 const ONE_SHARE = 10n ** 18n;
 
 const ts = () => new Date().toISOString().slice(11, 19);
 
-/** Human-readable USDC amount. */
-const units = (raw: bigint) => formatUnits(raw, USDC_DECIMALS);
+/** Human-readable underlying amount. */
+const units = (raw: bigint) => formatUnits(raw, product.underlying.decimals);
 
 function banner(mode: string, cfg: ReturnType<typeof loadConfig>, floor: string) {
   console.log("──────────────────────────────────────────────────────────────");
-  console.log("  sVUSD Arbitrage Bot");
+  console.log("  Vetro Arbitrage Bot");
+  console.log(`  Product:     ${product.name} ↔ ${product.underlying.symbol}`);
   console.log(`  Mode:        ${mode}`);
   console.log(`  Floor:       ${floor}`);
   console.log(`  Slippage:    ${cfg.slippageBps} bps`);
   const venues = ["curve", ...buildAggregators(cfg).map((a) => a.name)];
   console.log(`  Venues:      ${venues.join(", ")}`);
-  console.log(`  Probe sizes: ${PROBE_AMOUNTS.map(units).join(", ")} USDC`);
+  console.log(
+    `  Probe sizes: ${product.probeAmounts.map(units).join(", ")} ${product.underlying.symbol}`,
+  );
   console.log("──────────────────────────────────────────────────────────────");
 }
 
 function fmt(o: Opportunity): string {
   const flag = o.profitable ? "✅ PROFITABLE" : "  below-gate ";
   return (
-    `${flag} ${o.direction.padEnd(12)} ${units(o.amountIn)}→${units(o.amountOut)} USDC ` +
+    `${flag} ${o.direction.padEnd(12)} ${units(o.amountIn)}→${units(o.amountOut)} ${product.underlying.symbol} ` +
     `| profit ${units(o.grossProfit)} gross (${o.grossSpreadBps.toFixed(1)} bps) ` +
     `→ ${units(o.netProfit)} after gas`
   );
@@ -67,11 +71,11 @@ async function main() {
     transport: http(cfg.rpcUrl),
     batch: {multicall: true},
   });
-  const vault = new StakingVault(SVUSD_ADDRESS, publicClient);
-  const gateway = new Gateway(GATEWAY_ADDRESS, publicClient);
+  const vault = new StakingVault(product.stakingVault, publicClient);
+  const gateway = new Gateway(product.gateway, publicClient);
   const aggregators = buildAggregators(cfg);
   const router = new SwapRouter(new CurveQuoter(publicClient), aggregators, cfg.slippageBps);
-  const monitor = new Monitor(cfg, router, vault, gateway, publicClient);
+  const monitor = new Monitor(cfg, product, router, vault, gateway, publicClient);
 
   // A contract (read-only) whenever one is configured, so the bot reads the live on-chain
   // floor as the source of truth even in dry-run. Jobs need a signer on top of that.
@@ -85,7 +89,7 @@ async function main() {
     arb = new Arbitrage(cfg.arbitrageAddress as Address, publicClient, walletClient, account);
     if (account) {
       const executor = new Executor(cfg, publicClient, account);
-      jobs = new Jobs(cfg, arb, executor, monitor);
+      jobs = new Jobs(cfg, product, arb, executor, monitor);
       const isKeeper = await arb.isKeeper(account.address);
       console.log(`  executor: ${account.address} keeper=${isKeeper} arb=${cfg.arbitrageAddress}`);
       if (!isKeeper)
@@ -114,14 +118,16 @@ async function main() {
   const tick = async (): Promise<void> => {
     try {
       const fairValue = await vault.previewRedeem(ONE_SHARE);
-      console.log(`[${ts()}] sVUSD fair value=${Number(formatUnits(fairValue, 18)).toFixed(4)}`);
+      console.log(
+        `[${ts()}] ${product.name} fair value=${Number(formatUnits(fairValue, 18)).toFixed(4)}`,
+      );
 
       const gasCost = await monitor.currentGasCost();
       if (gasCost === null) {
         console.log("  gas: unpriceable this tick, not trading");
         return;
       }
-      console.log(`  gas: ~${units(gasCost)} USDC/trade (live)`);
+      console.log(`  gas: ~${units(gasCost)} ${product.underlying.symbol}/trade (live)`);
 
       const minProfitBps = arb ? Number(await arb.minProfitBps()) : cfg.minProfitBps;
       const opps = await monitor.scan(minProfitBps, gasCost);

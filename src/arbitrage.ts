@@ -11,8 +11,8 @@ import type {Direction} from "./types.js";
 
 const ARBITRAGE_ABI = parseAbi([
   "struct SwapParams { address target; address approveTarget; bytes swapCalldata; uint256 minAmountOut; }",
-  "function buyAndRedeem(uint256 amount, SwapParams buy, uint256 minProfit) returns (uint256 profit)",
-  "function mintAndSell(uint256 amount, SwapParams sell, uint256 minProfit) returns (uint256 profit)",
+  "function buyAndRedeem(address underlying, uint256 amount, SwapParams buy, uint256 minProfit) returns (uint256 profit)",
+  "function mintAndSell(address underlying, uint256 amount, SwapParams sell, uint256 minProfit) returns (uint256 profit)",
   "function isKeeper(address account) view returns (bool)",
   "function minProfitBps() view returns (uint256)",
 ]);
@@ -56,12 +56,18 @@ export class Arbitrage {
    * carry the SAME limit: a simulation run without one proves only that the call does not
    * revert, never that it fits the gas the broadcast will supply.
    */
-  execute(direction: Direction, amount: bigint, swap: Swap, minProfit: bigint) {
+  execute(
+    direction: Direction,
+    underlying: Address,
+    amount: bigint,
+    swap: Swap,
+    minProfit: bigint,
+  ) {
     const call = {
       address: this.address,
       abi: ARBITRAGE_ABI,
       functionName: direction,
-      args: [amount, swap, minProfit],
+      args: [underlying, amount, swap, minProfit],
       account: this.account,
     } as const;
 

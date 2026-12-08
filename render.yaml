@@ -1,4 +1,4 @@
-# Render blueprint for the sVUSD arbitrage keeper.
+# Render blueprint for the Vetro arbitrage keeper.
 #
 # ONE instance only. The bot signs from a single EOA, so a second instance would
 # broadcast on the same nonce and the two would clobber each other. numInstances is

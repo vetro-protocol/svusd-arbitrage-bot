@@ -1,12 +1,24 @@
 import type {Address, PublicClient} from "viem";
 import {vi} from "vitest";
 import type {Config} from "../../src/config.js";
+import {type Product, SVUSD_PRODUCT} from "../../src/products.js";
 
 // Explicit valid 20-byte addresses (kept simple so intent reads at the call site).
 export const ARB = "0x000000000000000000000000000000000000dEaD" as Address;
 export const KEEPER = "0x0000000000000000000000000000000000000001" as Address;
 export const BENEFICIARY = "0x0000000000000000000000000000000000000002" as Address;
 export const RECEIVER = "0x000000000000000000000000000000000000bEEF" as Address;
+
+/** A BTC-like product: same shape as sVUSD, but with 8 decimals. */
+export const BTC_PRODUCT: Product = {
+  ...SVUSD_PRODUCT,
+  name: "svetBTC",
+  underlying: {
+    address: "0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599",
+    symbol: "WBTC",
+    decimals: 8,
+  },
+};
 
 /** A complete, valid Config in safe dry-run defaults; override only what a test cares about. */
 export function makeConfig(over: Partial<Config> = {}): Config {

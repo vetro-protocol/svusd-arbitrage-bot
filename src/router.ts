@@ -2,7 +2,7 @@ import type {Address} from "viem";
 import type {AggregatorAdapter} from "./aggregators.js";
 import {CHAIN_ID} from "./constants.js";
 import type {CurveQuoter} from "./curve.js";
-import type {SwapRoute} from "./routes.js";
+import type {SwapRoute} from "./products.js";
 import {buildCurveSwap, type Swap} from "./swapBuilder.js";
 
 /**
