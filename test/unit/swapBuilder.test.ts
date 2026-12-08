@@ -1,38 +1,55 @@
-// buildEntrySwap: the Curve router calldata the contract executes. target/approveTarget point at the
-// router, the bot's floor is the on-chain minAmountOut, and the encoded args carry amount/min/receiver.
+// buildCurveSwap: the Curve router calldata the contract executes.
 
-import {decodeFunctionData, parseAbi} from "viem";
+import {decodeFunctionData, zeroAddress} from "viem";
 import {describe, expect, it} from "vitest";
-import {CURVE_ROUTE, CURVE_ROUTER, SVUSD_ADDRESS, VUSD_ADDRESS} from "../../src/constants.js";
-import {buildEntrySwap} from "../../src/swapBuilder.js";
+import {CURVE_ROUTER, SVUSD_ADDRESS, USDC_ADDRESS} from "../../src/constants.js";
+import {BUY_ROUTE} from "../../src/routes.js";
+import {buildCurveSwap, ROUTER_ABI} from "../../src/swapBuilder.js";
 import {RECEIVER} from "./helpers.js";
 
-const ROUTER_ABI = parseAbi([
-  "function exchange(address[11] _route, uint256[5][5] _swap_params, uint256 _amount, uint256 _min_dy, address[5] _pools, address _receiver) payable returns (uint256)",
-]);
+const {hops} = BUY_ROUTE;
 
-describe("buildEntrySwap", () => {
+function build(over: {amountIn?: bigint; minAmountOut?: bigint} = {}) {
+  return buildCurveSwap({
+    route: BUY_ROUTE,
+    amountIn: 1_000n,
+    minAmountOut: 950n,
+    receiver: RECEIVER,
+    ...over,
+  });
+}
+
+describe("buildCurveSwap", () => {
   it("targets the Curve router and stamps the floor as minAmountOut", () => {
-    const swap = buildEntrySwap({amountVusd: 1_000n, minSvusdOut: 950n, receiver: RECEIVER});
+    const swap = build();
     expect(swap.target).toBe(CURVE_ROUTER);
     expect(swap.approveTarget).toBe(CURVE_ROUTER);
     expect(swap.minAmountOut).toBe(950n);
   });
 
-  it("encodes exchange() with the VUSD->sVUSD route, amount, min, and receiver", () => {
-    const swap = buildEntrySwap({amountVusd: 1_000n, minSvusdOut: 950n, receiver: RECEIVER});
-    const {functionName, args} = decodeFunctionData({abi: ROUTER_ABI, data: swap.swapCalldata});
-    expect(functionName).toBe("exchange");
-    expect(args[0]).toEqual(CURVE_ROUTE); // route: VUSD -> crvUSD -> sVUSD, zero-padded
-    expect(args[0][0]).toBe(VUSD_ADDRESS);
-    expect(args[0][4]).toBe(SVUSD_ADDRESS);
-    expect(args[2]).toBe(1_000n); // amount
-    expect(args[3]).toBe(950n); // min_dy
+  it("encodes exchange() with the zero-padded route", () => {
+    const {args} = decodeFunctionData({abi: ROUTER_ABI, data: build().swapCalldata});
+    expect(args[0]).toEqual([
+      USDC_ADDRESS,
+      hops[0].pool,
+      hops[0].tokenOut,
+      hops[1].pool,
+      SVUSD_ADDRESS,
+      ...Array(6).fill(zeroAddress),
+    ]);
+    expect(args[1]).toEqual([
+      [0n, 1n, 1n, 1n, 2n],
+      [0n, 1n, 1n, 1n, 2n],
+      ...Array(3).fill([0n, 0n, 0n, 0n, 0n]),
+    ]);
+    expect(args[2]).toBe(1_000n);
+    expect(args[3]).toBe(950n);
+    expect(args[4]).toEqual([hops[0].pool, hops[1].pool, ...Array(3).fill(zeroAddress)]);
     expect(args[5]).toBe(RECEIVER);
   });
 
   it("rejects non-positive amounts", () => {
-    expect(() => buildEntrySwap({amountVusd: 0n, minSvusdOut: 1n, receiver: RECEIVER})).toThrow();
-    expect(() => buildEntrySwap({amountVusd: 1n, minSvusdOut: 0n, receiver: RECEIVER})).toThrow();
+    expect(() => build({amountIn: 0n})).toThrow();
+    expect(() => build({minAmountOut: 0n})).toThrow();
   });
 });

@@ -40,19 +40,13 @@ services:
       # ── Profit / sizing / safety knobs (mirror .env.example) ──
       - key: MIN_PROFIT_BPS
         value: "0"
-      # Gas is priced live (gasPrice * units * ETH/USD); opens pause if it can't be read.
-      - key: GAS_UNITS_PER_ROUND_TRIP
-        value: "810000"
-      - key: BUFFER_BPS
-        value: "30"
+      # Gas is priced live (gasPrice * units * ETH price); trades pause if it can't be read.
+      - key: GAS_UNITS
+        value: "1200000"
       - key: MAX_GAS_PRICE_GWEI
         value: "40"
-      - key: MAX_TX_SPEND_VUSD
-        value: "10000"
-      - key: ENTRY_SLIPPAGE_BPS
+      - key: SLIPPAGE_BPS
         value: "50"
-      - key: PROBE_SIZES_VUSD
-        value: "1000,5000,10000,25000"
       - key: POLL_INTERVAL_MS
         value: "15000"
       - key: ENABLE_AGGREGATORS

@@ -1,264 +1,98 @@
-// Jobs.open() and Jobs.settle() control flow, with the contract collaborators mocked.
-//
-// settle's batch-revert fallback (settleClaimablePositions reverts -> settle each matured id on its
-// own) is the one path the anvil rehearsal cannot reach: it needs a batch that reverts while
-// individual ids still settle, which does not occur against a healthy fork. So it lives here.
+// Jobs.execute control flow, with the collaborators mocked.
 
-import type {Address, PublicClient} from "viem";
-import {describe, expect, it, vi} from "vitest";
+import {beforeEach, describe, expect, it, vi} from "vitest";
 import type {Arbitrage} from "../../src/arbitrage.js";
-import type {Config} from "../../src/config.js";
-import type {ExecOutcome, Executor, TxPlan} from "../../src/executor.js";
+import type {Executor} from "../../src/executor.js";
 import {Jobs} from "../../src/jobs.js";
-import type {EvaluatedOpportunity, Monitor} from "../../src/monitor.js";
-import type {EntryPlan} from "../../src/router.js";
-import type {StakingVault} from "../../src/stakingVault.js";
-import type {EntrySwap} from "../../src/swapBuilder.js";
+import type {Monitor} from "../../src/monitor.js";
 import type {Opportunity} from "../../src/types.js";
 import {ARB, makeConfig, RECEIVER} from "./helpers.js";
 
-const txPlan = () => ({simulate: async () => {}, send: async () => "0x1" as `0x${string}`});
-const ONE = 10n ** 18n;
+const SWAP = {
+  target: RECEIVER,
+  approveTarget: RECEIVER,
+  swapCalldata: "0x",
+  minAmountOut: 1n,
+} as const;
 
-// ── settle() ───────────────────────────────────────────────────────────────
-
-function settleHarness(opts: {
-  openIds: bigint[];
-  claimableIds: bigint[];
-  batchOutcome: ExecOutcome;
-  batchCap?: number;
-}) {
-  const runLabels: string[] = [];
-  const settledIds: bigint[] = [];
-  let batchMaxCount: bigint | undefined;
-
-  const arb = {
-    address: ARB,
-    openRequestIds: async () => opts.openIds,
-    settleClaimablePositions: (maxCount: bigint) => {
-      batchMaxCount = maxCount;
-      return txPlan();
-    },
-    settlePosition: (id: bigint) => {
-      settledIds.push(id);
-      return txPlan();
-    },
-  } as unknown as Arbitrage;
-
-  const vault = {getClaimableRequests: async () => opts.claimableIds} as unknown as StakingVault;
-
-  const executor = {
-    run: async (p: TxPlan): Promise<ExecOutcome> => {
-      runLabels.push(p.label);
-      // The first run is the batch; per-id retries always report sent.
-      return p.label.startsWith("settle #") ? {status: "sent"} : opts.batchOutcome;
-    },
-  } as unknown as Executor;
-
-  const config = makeConfig({settleBatchCap: opts.batchCap ?? 50});
-  const jobs = new Jobs(config, {} as PublicClient, vault, arb, executor, {} as Monitor);
-  return {jobs, runLabels, settledIds, getBatchMaxCount: () => batchMaxCount};
-}
-
-describe("Jobs.settle", () => {
-  it("no matured ids sends no tx and returns the open count", async () => {
-    const h = settleHarness({openIds: [7n, 8n], claimableIds: [], batchOutcome: {status: "sent"}});
-    expect(await h.jobs.settle()).toBe(2);
-    expect(h.runLabels).toEqual([]);
-    expect(h.settledIds).toEqual([]);
-  });
-
-  it("batch settle succeeds with no per-id fallback", async () => {
-    const h = settleHarness({
-      openIds: [1n, 2n],
-      claimableIds: [1n, 2n],
-      batchOutcome: {status: "sent"},
-    });
-    expect(await h.jobs.settle()).toBe(2);
-    expect(h.getBatchMaxCount()).toBe(50n); // passes the cap, not an unbounded sentinel
-    expect(h.runLabels).toEqual(["settle 2 of 2 matured"]);
-    expect(h.settledIds).toEqual([]);
-  });
-
-  it("caps the batch: only the first settleBatchCap matured are settled this tick", async () => {
-    const h = settleHarness({
-      openIds: [1n, 2n, 3n, 4n, 5n],
-      claimableIds: [1n, 2n, 3n, 4n, 5n],
-      batchOutcome: {status: "sent"},
-      batchCap: 2,
-    });
-    await h.jobs.settle();
-    expect(h.getBatchMaxCount()).toBe(2n);
-    expect(h.runLabels).toEqual(["settle 2 of 5 matured"]);
-  });
-
-  it("batch revert falls back to settling each id, bounded by the cap", async () => {
-    const h = settleHarness({
-      openIds: [1n, 2n, 3n, 4n, 5n],
-      claimableIds: [1n, 2n, 3n, 4n, 5n],
-      batchOutcome: {status: "revert", detail: "one bad id"},
-      batchCap: 3,
-    });
-    expect(await h.jobs.settle()).toBe(5);
-    expect(h.runLabels).toEqual(["settle 3 of 5 matured", "settle #1", "settle #2", "settle #3"]);
-    expect(h.settledIds).toEqual([1n, 2n, 3n]); // the 2 beyond the cap wait for the next tick
-  });
+beforeEach(() => {
+  vi.spyOn(console, "log").mockImplementation(() => {});
 });
-
-// ── open() ───────────────────────────────────────────────────────────────────
 
 function opp(over: Partial<Opportunity> = {}): Opportunity {
   return {
-    vusdAmount: 1_000n * ONE,
-    sharesOut: 995n * ONE,
-    dexBuyPrice: 1,
-    vusdLocked: 1_010n * ONE,
-    grossProfitVusd: 10n * ONE,
+    amountIn: 1_000_000_000n,
+    amountOut: 1_010_000_000n,
+    grossProfit: 10_000_000n,
     grossSpreadBps: 100,
-    netProfitVusd: 9n * ONE,
-    netProfitAfterBufferVusd: 8n * ONE,
-    contractFloorVusd: 1_000n * ONE,
+    netProfit: 9_000_000n,
     profitable: true,
+    plan: {venue: "curve", amountOut: 960_000n, build: vi.fn().mockResolvedValue(SWAP)},
     ...over,
   };
 }
 
-function openHarness(opts: {
-  reserves: bigint;
-  opps: Opportunity[];
-  fresh: EvaluatedOpportunity | null;
-  config?: Partial<Config>;
-}) {
-  const built: {minShares?: bigint; receiver?: Address} = {};
-  const opened: {vusdAmount?: bigint; buy?: EntrySwap; minProfit?: bigint} = {};
-  const runs: TxPlan[] = [];
-
-  const plan: EntryPlan = {
-    venue: "curve",
-    sharesOut: opts.fresh?.sharesOut ?? 0n,
-    build: async (minShares, receiver) => {
-      built.minShares = minShares;
-      built.receiver = receiver;
-      return {
-        target: RECEIVER,
-        approveTarget: RECEIVER,
-        swapCalldata: "0x",
-        minAmountOut: minShares,
-      };
-    },
+function harness(opts: {fresh?: Opportunity | null; canExecute?: boolean} = {}) {
+  const tx = {simulate: vi.fn(), send: vi.fn()};
+  const arb = {address: ARB, execute: vi.fn().mockReturnValue(tx)};
+  const executor = {run: vi.fn().mockResolvedValue({status: "simulated"})};
+  const monitor = {
+    canExecute: vi.fn().mockResolvedValue(opts.canExecute ?? true),
+    evaluate: vi.fn().mockResolvedValue(opts.fresh === undefined ? opp() : opts.fresh),
   };
-  const fresh = opts.fresh ? ({...opts.fresh, plan} as EvaluatedOpportunity) : null;
-
-  const client = {
-    readContract: vi.fn().mockResolvedValue(opts.reserves),
-  } as unknown as PublicClient;
-  const arb = {
-    address: ARB,
-    openPosition: (vusdAmount: bigint, buy: EntrySwap, minProfit: bigint) => {
-      opened.vusdAmount = vusdAmount;
-      opened.buy = buy;
-      opened.minProfit = minProfit;
-      return txPlan();
-    },
-  } as unknown as Arbitrage;
-  const monitor = {evaluate: vi.fn().mockResolvedValue(fresh)} as unknown as Monitor;
-  const executor = {
-    run: async (p: TxPlan): Promise<ExecOutcome> => {
-      runs.push(p);
-      return {status: "simulated"};
-    },
-  } as unknown as Executor;
-
-  const config = makeConfig(opts.config);
-  const jobs = new Jobs(config, client, {} as StakingVault, arb, executor, monitor);
-  return {jobs, monitor, built, opened, runs};
+  const jobs = new Jobs(
+    makeConfig({slippageBps: 50}),
+    arb as unknown as Arbitrage,
+    executor as unknown as Executor,
+    monitor as unknown as Monitor,
+  );
+  return {jobs, arb, executor, monitor};
 }
 
-describe("Jobs.open", () => {
-  it("opens the best affordable profitable candidate, re-quotes, and runs the executor", async () => {
-    const h = openHarness({
-      reserves: 5_000n * ONE,
-      opps: [opp()],
-      fresh: opp() as EvaluatedOpportunity,
-    });
-    await h.jobs.open([opp()], 30, 0n);
+describe("Jobs.execute", () => {
+  it("quotes the best candidate again and sends it with discounted floors", async () => {
+    const fresh = opp();
+    const {jobs, arb, executor, monitor} = harness({fresh});
+    await jobs.execute([fresh], 30, 5n);
 
-    // tolerance = 10000 - 50 slippage = 9950
-    expect(h.built.minShares).toBe((995n * ONE * 9950n) / 10_000n);
-    expect(h.built.receiver).toBe(ARB);
-    expect(h.opened.vusdAmount).toBe(1_000n * ONE);
-    expect(h.opened.minProfit).toBe((10n * ONE * 9950n) / 10_000n);
-    expect(h.runs).toHaveLength(1);
-    expect(h.runs[0].label).toContain("via curve");
-    expect(h.runs[0].spendVusd).toBe(1_000n * ONE);
+    expect(monitor.evaluate).toHaveBeenCalledWith(1_000_000_000n, 30, 5n);
+    expect(fresh.plan.build).toHaveBeenCalledWith(955_200n, ARB); // 960_000 - 50 bps
+    expect(arb.execute).toHaveBeenCalledWith(
+      1_000_000_000n,
+      SWAP,
+      9_950_000n, // 10_000_000 - 50 bps
+    );
+    expect(executor.run).toHaveBeenCalledWith(
+      expect.objectContaining({label: "buyAndRedeem 1000 USDC via curve"}),
+    );
+  });
+
+  it("takes the first profitable candidate", async () => {
+    const {jobs, monitor} = harness();
+    await jobs.execute([opp({amountIn: 1n, profitable: false}), opp({amountIn: 2n})], 30, 0n);
+    expect(monitor.evaluate).toHaveBeenCalledWith(2n, 30, 0n);
   });
 
   it("does nothing when no candidate is profitable", async () => {
-    const h = openHarness({
-      reserves: 5_000n * ONE,
-      opps: [opp({profitable: false})],
-      fresh: opp() as EvaluatedOpportunity,
-    });
-    await h.jobs.open([opp({profitable: false})], 30, 0n);
-    expect(h.runs).toHaveLength(0);
-    expect(h.monitor.evaluate).not.toHaveBeenCalled();
+    const {jobs, executor, monitor} = harness();
+    await jobs.execute([opp({profitable: false})], 30, 0n);
+    expect(monitor.canExecute).not.toHaveBeenCalled();
+    expect(executor.run).not.toHaveBeenCalled();
   });
 
-  it("skips a candidate above the min(reserves, spend-cap) affordability cap", async () => {
-    // Reserves 500 < the 1000 probe, so nothing is affordable even though the spend cap is 10k.
-    const h = openHarness({
-      reserves: 500n * ONE,
-      opps: [opp()],
-      fresh: opp() as EvaluatedOpportunity,
-    });
-    await h.jobs.open([opp()], 30, 0n);
-    expect(h.runs).toHaveLength(0);
+  it("does nothing when the contract is not whitelisted", async () => {
+    const {jobs, executor, monitor} = harness({canExecute: false});
+    await jobs.execute([opp()], 30, 0n);
+    expect(monitor.canExecute).toHaveBeenCalledWith(ARB);
+    expect(executor.run).not.toHaveBeenCalled();
   });
 
-  it("bails when the fresh re-quote is no longer profitable (the edge vanished)", async () => {
-    const h = openHarness({
-      reserves: 5_000n * ONE,
-      opps: [opp()],
-      fresh: opp({profitable: false}) as EvaluatedOpportunity,
-    });
-    await h.jobs.open([opp()], 30, 0n);
-    expect(h.monitor.evaluate).toHaveBeenCalledOnce();
-    expect(h.runs).toHaveLength(0);
-  });
-
-  it("bails when the discounted profit floor is break-even (<= 0)", async () => {
-    const h = openHarness({
-      reserves: 5_000n * ONE,
-      opps: [opp()],
-      fresh: opp({vusdLocked: 1_000n * ONE}) as EvaluatedOpportunity, // locked == amount -> minProfit 0
-    });
-    await h.jobs.open([opp()], 30, 0n);
-    expect(h.runs).toHaveLength(0);
-  });
-
-  it("clamps affordability to the spend cap when it is below reserves", async () => {
-    // reserves 5000 but the per-tx spend cap is 500, so the 1000 probe is unaffordable
-    const h = openHarness({
-      reserves: 5_000n * ONE,
-      opps: [opp()],
-      fresh: opp() as EvaluatedOpportunity,
-      config: {maxTxSpendVusd: 500n * ONE},
-    });
-    await h.jobs.open([opp()], 30, 0n);
-    expect(h.runs).toHaveLength(0);
-    expect(h.monitor.evaluate).not.toHaveBeenCalled();
-  });
-
-  it("picks the first affordable-and-profitable candidate, skipping an unaffordable earlier one", async () => {
-    const tooBig = opp({vusdAmount: 9_000n * ONE});
-    const affordable = opp({vusdAmount: 1_000n * ONE});
-    const h = openHarness({
-      reserves: 5_000n * ONE,
-      opps: [tooBig, affordable],
-      fresh: affordable as EvaluatedOpportunity,
-    });
-    await h.jobs.open([tooBig, affordable], 30, 0n);
-    expect(h.monitor.evaluate).toHaveBeenCalledWith(1_000n * ONE, 30, 0n); // re-quoted the affordable one
-    expect(h.opened.vusdAmount).toBe(1_000n * ONE);
+  it.each([
+    ["is no longer profitable", opp({profitable: false})],
+    ["has no route", null],
+  ])("bails when the fresh quote %s", async (_, fresh) => {
+    const {jobs, executor} = harness({fresh});
+    await jobs.execute([opp()], 30, 0n);
+    expect(executor.run).not.toHaveBeenCalled();
   });
 });

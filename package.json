@@ -2,7 +2,7 @@
   "name": "svusd-arb-bot",
   "version": "0.1.0",
   "private": true,
-  "description": "sVUSD arbitrage bot: buy sVUSD below fair value on Curve, redeem via the StakingVault 7-day cooldown, capture the spread. Contract-custody; stateless bot, on-chain position state.",
+  "description": "sVUSD arbitrage bot: buy sVUSD below its value and redeem it to USDC in one flash-loan transaction.",
   "type": "module",
   "scripts": {
     "build": "tsc",

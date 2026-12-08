@@ -1,28 +1,29 @@
 // CurveQuoter: get_dy(i,j,dx) so quotes include price impact. It tries the int128-index ABI first
-// and falls back to the uint256-index ABI (NG pools), and chains VUSD -> crvUSD -> sVUSD.
+// and falls back to the uint256-index ABI (NG pools), and chains the hops.
 
 import type {PublicClient} from "viem";
 import {describe, expect, it, vi} from "vitest";
-import {POOL_CRVUSD_SVUSD, POOL_VUSD_CRVUSD} from "../../src/constants.js";
 import {CurveQuoter} from "../../src/curve.js";
+import {BUY_ROUTE} from "../../src/routes.js";
+
+const HOPS = BUY_ROUTE.hops;
 
 function quoterWith(readContract: ReturnType<typeof vi.fn>) {
   return new CurveQuoter({readContract} as unknown as PublicClient);
 }
 
 describe("CurveQuoter", () => {
-  it("chains both hops: VUSD -> crvUSD -> sVUSD", async () => {
+  it("chains the hops", async () => {
     const readContract = vi.fn().mockResolvedValueOnce(500n).mockResolvedValueOnce(480n);
-    const out = await quoterWith(readContract).vusdToSvusd(1_000n);
-    expect(out).toBe(480n);
+    expect(await quoterWith(readContract).quote(HOPS, 1_000n)).toBe(480n);
     expect(readContract).toHaveBeenCalledTimes(2);
     expect(readContract.mock.calls[0][0]).toMatchObject({
-      address: POOL_VUSD_CRVUSD.address,
+      address: HOPS[0].pool,
       functionName: "get_dy",
       args: [0n, 1n, 1_000n],
     });
     expect(readContract.mock.calls[1][0]).toMatchObject({
-      address: POOL_CRVUSD_SVUSD.address,
+      address: HOPS[1].pool,
       functionName: "get_dy",
       args: [0n, 1n, 500n],
     });
@@ -33,17 +34,13 @@ describe("CurveQuoter", () => {
       .fn()
       .mockRejectedValueOnce(new Error("no int128 get_dy"))
       .mockResolvedValueOnce(777n);
-    const out = await quoterWith(readContract).vusdToCrvusd(1_000n);
-    expect(out).toBe(777n);
-    expect(readContract).toHaveBeenCalledTimes(2); // int128 attempt, then uint256 fallback
-    // The retry must use a DIFFERENT (uint256) ABI, not re-issue the same int128 call.
-    const abi0 = (readContract.mock.calls[0][0] as {abi: unknown}).abi;
-    const abi1 = (readContract.mock.calls[1][0] as {abi: unknown}).abi;
-    expect(abi1).not.toBe(abi0);
+    expect(await quoterWith(readContract).quote([HOPS[0]], 1_000n)).toBe(777n);
+    expect(readContract).toHaveBeenCalledTimes(2);
+    expect(readContract.mock.calls[1][0].abi).not.toBe(readContract.mock.calls[0][0].abi);
   });
 
   it("propagates when both index ABIs revert", async () => {
     const readContract = vi.fn().mockRejectedValue(new Error("dead pool"));
-    await expect(quoterWith(readContract).crvusdToSvusd(1_000n)).rejects.toThrow("dead pool");
+    await expect(quoterWith(readContract).quote(HOPS, 1_000n)).rejects.toThrow("dead pool");
   });
 });

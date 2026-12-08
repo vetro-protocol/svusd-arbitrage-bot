@@ -14,7 +14,6 @@ export interface HealthSnapshot {
   uptimeSec: number;
   lastTickAt: string | null;
   ticks: number;
-  openPositions: number | null;
   lastError: string | null;
 }
 
@@ -24,7 +23,6 @@ export class Health {
   private lastTickAt: number | null = null;
   private ticks = 0;
   private lastError: string | null = null;
-  private openPositions: number | null = null;
 
   constructor(
     private readonly mode: string,
@@ -38,12 +36,11 @@ export class Health {
     this.lastActivityAt = Date.now();
   }
 
-  tickEnd(openPositions: number | null): void {
+  tickEnd(): void {
     const now = Date.now();
     this.lastActivityAt = now;
     this.lastTickAt = now;
     this.ticks += 1;
-    if (openPositions !== null) this.openPositions = openPositions;
   }
 
   /** An error is still progress: the loop caught it and will reschedule, so stamp activity. */
@@ -66,7 +63,6 @@ export class Health {
       uptimeSec: Math.floor((now - this.startedAt) / 1000),
       lastTickAt: this.lastTickAt ? new Date(this.lastTickAt).toISOString() : null,
       ticks: this.ticks,
-      openPositions: this.openPositions,
       lastError: this.lastError,
     };
   }

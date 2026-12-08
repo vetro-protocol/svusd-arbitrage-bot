@@ -1,20 +1,20 @@
 // End-to-end rehearsal of the live bot against an anvil mainnet fork.
 //
-// Exercises the real src/ modules (Monitor, CurveQuoter, StakingVault, Arbitrage, Executor, Jobs,
-// buildEntrySwap) the way production runs them: deploy the contract, fund it with VUSD, then drive
-// one full open -> 7-day cooldown -> settle round trip and assert the
-// executor's PAUSED / spend-cap / gas-cap gates. This is the one path the Foundry suite cannot cover,
-// since those gates and the calldata builder live in TypeScript.
+// Runs the real src/ modules the way production does: deploy and whitelist the contract, push sVUSD
+// below its value on the real Curve pool, then let the bot find and execute one atomic trade. It also
+// checks the executor's safety gates.
 //
 // Run via scripts/rehearse.sh, which boots anvil and sets ANVIL_RPC.
 
 import {readFileSync} from "node:fs";
 import {
+  type Abi,
   type Address,
   createPublicClient,
   createTestClient,
   createWalletClient,
   encodeAbiParameters,
+  formatUnits,
   type Hash,
   http,
   keccak256,
@@ -26,12 +26,19 @@ import {privateKeyToAccount} from "viem/accounts";
 import {mainnet} from "viem/chains";
 import {Arbitrage} from "../src/arbitrage.js";
 import type {Config} from "../src/config.js";
-import {SVUSD_ADDRESS, VUSD_ADDRESS} from "../src/constants.js";
+import {
+  GATEWAY_ADDRESS,
+  SVUSD_ADDRESS,
+  USDC_ADDRESS,
+  USDC_DECIMALS,
+} from "../src/constants.js";
 import {CurveQuoter} from "../src/curve.js";
 import {Executor, type TxPlan} from "../src/executor.js";
+import {Gateway} from "../src/gateway.js";
 import {Jobs} from "../src/jobs.js";
 import {Monitor} from "../src/monitor.js";
-import {EntryRouter} from "../src/router.js";
+import {SwapRouter} from "../src/router.js";
+import {BUY_ROUTE} from "../src/routes.js";
 import {StakingVault} from "../src/stakingVault.js";
 
 const RPC = process.env.ANVIL_RPC ?? "http://127.0.0.1:8546";
@@ -41,7 +48,12 @@ const OWNER_KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f
 const KEEPER_KEY = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d" as const;
 const BENEFICIARY: Address = "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC";
 
-const FUND = parseEther("2000"); // a size with a live spread at head; the open phase needs a real edge
+const GOVERNOR: Address = "0x6649Ddb5c7e52348b73c8bBdD2A1cbA630b7AaEA";
+const MIN_PROFIT_BPS = 30n;
+/** sVUSD sold into the pool to create the discount. */
+const DUMP = parseEther("5000");
+/** ERC-7201 slot of OpenZeppelin's ERC20Upgradeable `_balances` (sVUSD). */
+const SVUSD_BALANCES_SLOT = 0x52c63247e1f47db19d5ce0460030c497f067ca4cebf71ba98eeadabe20bace00n;
 
 const owner = privateKeyToAccount(OWNER_KEY);
 const keeper = privateKeyToAccount(KEEPER_KEY);
@@ -50,8 +62,15 @@ const publicClient = createPublicClient({chain: mainnet, transport: http(RPC), b
 const testClient = createTestClient({chain: mainnet, mode: "anvil", transport: http(RPC)});
 const ownerWallet = createWalletClient({account: owner, chain: mainnet, transport: http(RPC)});
 const keeperWallet = createWalletClient({account: keeper, chain: mainnet, transport: http(RPC)});
+const governorWallet = createWalletClient({account: GOVERNOR, chain: mainnet, transport: http(RPC)});
 
-const ERC20 = parseAbi(["function balanceOf(address) view returns (uint256)"]);
+const ABI = parseAbi([
+  "function balanceOf(address) view returns (uint256)",
+  "function approve(address, uint256) returns (bool)",
+  "function exchange(int128 i, int128 j, uint256 dx, uint256 minDy) returns (uint256)",
+  "function updateInstantWithdrawWhitelist(address account, bool status)",
+  "function addToInstantRedeemWhitelist(address account)",
+]);
 
 let failures = 0;
 function check(label: string, ok: boolean, detail = "") {
@@ -62,26 +81,21 @@ function section(title: string) {
   console.log(`\n── ${title} ──`);
 }
 
-function balanceOf(holder: Address): Promise<bigint> {
-  return publicClient.readContract({address: VUSD_ADDRESS, abi: ERC20, functionName: "balanceOf", args: [holder]});
+async function mined(hash: Hash) {
+  const receipt = await publicClient.waitForTransactionReceipt({hash});
+  if (receipt.status !== "success") throw new Error(`tx ${hash} reverted`);
+  return receipt;
 }
 
-/** Mint VUSD into `holder` by overwriting its balances slot, so no pool or the vault is perturbed. */
-async function dealVusd(holder: Address, amount: bigint): Promise<void> {
-  const value = toHex(amount, {size: 32});
-  for (let i = 0n; i < 30n; i++) {
-    const slot = keccak256(
-      encodeAbiParameters([{type: "address"}, {type: "uint256"}], [holder, i]),
-    );
-    const prev = (await publicClient.getStorageAt({address: VUSD_ADDRESS, slot})) ?? toHex(0n, {size: 32});
-    await testClient.setStorageAt({address: VUSD_ADDRESS, index: slot, value});
-    if ((await balanceOf(holder)) === amount) return;
-    await testClient.setStorageAt({address: VUSD_ADDRESS, index: slot, value: prev});
-  }
-  throw new Error("dealVusd: could not locate VUSD balance slot");
+function usdcOf(holder: Address): Promise<bigint> {
+  return publicClient.readContract({
+    address: USDC_ADDRESS,
+    abi: ABI,
+    functionName: "balanceOf",
+    args: [holder],
+  });
 }
 
-/** Base config; each phase overrides only the field whose gate it exercises. */
 function makeConfig(over: Partial<Config>): Config {
   return {
     rpcUrl: RPC,
@@ -89,15 +103,11 @@ function makeConfig(over: Partial<Config>): Config {
     paused: false,
     privateKey: KEEPER_KEY,
     arbitrageAddress: undefined,
-    maxTxSpendVusd: parseEther("1000000"),
-    entrySlippageBps: 50,
+    slippageBps: 50,
     minProfitBps: 0,
-    gasUnitsPerRoundTrip: 810_000,
-    bufferBps: 0,
+    gasUnits: 1_000_000,
     maxGasPriceGwei: 1_000_000,
-    probeAmounts: [FUND],
     pollIntervalMs: 0,
-    settleBatchCap: 20,
     port: 0,
     healthStaleMs: 0,
     enableAggregators: false,
@@ -107,89 +117,122 @@ function makeConfig(over: Partial<Config>): Config {
 
 async function deploy(): Promise<Address> {
   const artifact = JSON.parse(
-    readFileSync(new URL("../out/SVusdArbitrage.sol/SVusdArbitrage.json", import.meta.url), "utf8"),
+    readFileSync(new URL("../out/Arbitrage.sol/Arbitrage.json", import.meta.url), "utf8"),
   );
   const hash = await ownerWallet.deployContract({
-    abi: artifact.abi,
+    abi: artifact.abi as Abi,
     bytecode: artifact.bytecode.object as `0x${string}`,
-    args: [SVUSD_ADDRESS, BENEFICIARY, keeper.address, owner.address],
+    args: [BENEFICIARY, keeper.address, owner.address, MIN_PROFIT_BPS],
   });
-  const receipt = await publicClient.waitForTransactionReceipt({hash});
-  if (!receipt.contractAddress) throw new Error("deploy: no contract address in receipt");
-  return receipt.contractAddress;
+  const {contractAddress} = await mined(hash);
+  if (!contractAddress) throw new Error("deploy: no contract address in receipt");
+  return contractAddress;
+}
+
+async function whitelist(account: Address): Promise<void> {
+  await testClient.impersonateAccount({address: GOVERNOR});
+  await testClient.setBalance({address: GOVERNOR, value: parseEther("1")});
+  await mined(
+    await governorWallet.writeContract({
+      address: SVUSD_ADDRESS,
+      abi: ABI,
+      functionName: "updateInstantWithdrawWhitelist",
+      args: [account, true],
+    }),
+  );
+  await mined(
+    await governorWallet.writeContract({
+      address: GATEWAY_ADDRESS,
+      abi: ABI,
+      functionName: "addToInstantRedeemWhitelist",
+      args: [account],
+    }),
+  );
+}
+
+/** Sell sVUSD that the owner got from nowhere into the pool, so that sVUSD trades below its value. */
+async function createDiscount(): Promise<void> {
+  const {pool, i, j} = BUY_ROUTE.hops[1];
+  const balanceKey = keccak256(
+    encodeAbiParameters(
+      [{type: "address"}, {type: "uint256"}],
+      [owner.address, SVUSD_BALANCES_SLOT],
+    ),
+  );
+  await testClient.setStorageAt({
+    address: SVUSD_ADDRESS,
+    index: balanceKey,
+    value: toHex(DUMP, {size: 32}),
+  });
+  await mined(
+    await ownerWallet.writeContract({
+      address: SVUSD_ADDRESS,
+      abi: ABI,
+      functionName: "approve",
+      args: [pool, DUMP],
+    }),
+  );
+  await mined(
+    await ownerWallet.writeContract({
+      address: pool,
+      abi: ABI,
+      functionName: "exchange",
+      args: [BigInt(j), BigInt(i), DUMP, 0n],
+    }),
+  );
 }
 
 async function main() {
   console.log(`sVUSD arb rehearsal on anvil fork (${RPC})`);
 
-  section("deploy + configure");
+  section("deploy");
   const arbAddress = await deploy();
-  console.log(`  contract ${arbAddress}, keeper ${keeper.address}`);
-
-  const vault = new StakingVault(publicClient);
   const arb = new Arbitrage(arbAddress, publicClient, keeperWallet, keeper);
   check("keeper enrolled", await arb.isKeeper(keeper.address));
+  check("floor set", (await arb.minProfitBps()) === MIN_PROFIT_BPS);
 
   // A send that throws proves the gate short-circuited before broadcast.
   section("executor safety gates");
-  const boom = async (): Promise<Hash> => {
-    throw new Error("gate should have blocked broadcast");
-  };
-  const gatePlan = (over: Partial<TxPlan>): TxPlan => ({
+  const gatePlan: TxPlan = {
     label: "gate",
     simulate: async () => {},
-    send: boom,
-    ...over,
-  });
-
+    send: async () => {
+      throw new Error("gate should have blocked broadcast");
+    },
+  };
   const paused = new Executor(makeConfig({paused: true}), publicClient, keeper);
-  check("PAUSED blocks broadcast", (await paused.run(gatePlan({spendVusd: FUND}))).status === "skipped-paused");
-
-  const capped = new Executor(makeConfig({maxTxSpendVusd: parseEther("100")}), publicClient, keeper);
-  const capOut = await capped.run(gatePlan({spendVusd: FUND}));
-  check("spend-cap blocks oversized open", capOut.status === "skipped-spend-cap", capOut.detail);
-
+  check("PAUSED blocks broadcast", (await paused.run(gatePlan)).status === "skipped-paused");
   const gasCapped = new Executor(makeConfig({maxGasPriceGwei: 0}), publicClient, keeper);
-  const gasOut = await gasCapped.run(gatePlan({spendVusd: FUND}));
-  check("gas-cap blocks when fee over ceiling", gasOut.status === "skipped-gas-cap", gasOut.detail);
-
-  // The per-open minProfit floor comes from a fresh sim, so any positive spread opens.
-  section("open -> cooldown -> settle round trip");
-  await dealVusd(arbAddress, FUND);
-  check("funded with VUSD", (await balanceOf(arbAddress)) === FUND);
+  check("gas cap blocks broadcast", (await gasCapped.run(gatePlan)).status === "skipped-gas-cap");
 
   const cfg = makeConfig({arbitrageAddress: arbAddress});
-  const router = new EntryRouter(new CurveQuoter(publicClient), [], cfg.entrySlippageBps);
-  const monitor = new Monitor(cfg, router, vault);
-  const executor = new Executor(cfg, publicClient, keeper);
-  const jobs = new Jobs(cfg, publicClient, vault, arb, executor, monitor);
+  const router = new SwapRouter(new CurveQuoter(publicClient), [], cfg.slippageBps);
+  const vault = new StakingVault(SVUSD_ADDRESS, publicClient);
+  const gateway = new Gateway(GATEWAY_ADDRESS, publicClient);
+  const monitor = new Monitor(cfg, router, vault, gateway, publicClient);
+  const jobs = new Jobs(cfg, arb, new Executor(cfg, publicClient, keeper), monitor);
 
-  const minProfitBps = Number(await arb.minProfitBps());
-  // Force gas to 0 so any positive spread opens; this harness exercises the round trip, not gas pricing.
-  const opps = await monitor.scan(minProfitBps, 0n);
-  await jobs.open(opps, minProfitBps, 0n);
+  /** Find the best trade and let the bot execute it. Returns the profit. */
+  const trade = async (): Promise<bigint> => {
+    const before = await usdcOf(BENEFICIARY);
+    const opps = await monitor.scan(Number(MIN_PROFIT_BPS), 0n);
+    check("discount found", opps[0]?.profitable, `${opps[0]?.grossSpreadBps} bps`);
+    await jobs.execute(opps, Number(MIN_PROFIT_BPS), 0n);
+    return (await usdcOf(BENEFICIARY)) - before;
+  };
+  const checkProfit = async (profit: bigint) => {
+    check("profit sent to beneficiary", profit > 0n, `${formatUnits(profit, USDC_DECIMALS)} USDC`);
+    check("contract holds no USDC", (await usdcOf(arbAddress)) === 0n);
+    const {transactions} = await publicClient.getBlock();
+    const {gasUsed} = await publicClient.getTransactionReceipt({hash: transactions[0]});
+    console.log(`  gas used: ${gasUsed}`);
+  };
 
-  const ids = await arb.openRequestIds();
-  check("one position opened", ids.length === 1, `ids=[${ids.join(",")}]`);
-  check("reserves fully spent on entry", (await balanceOf(arbAddress)) === 0n);
-  if (ids.length !== 1) throw new Error("open did not create a position; cannot rehearse settle");
-
-  const locked = await arb.lockedVusdOf(ids[0]);
-  const claimableAt = await vault.claimableAt(ids[0]);
-
-  await testClient.increaseTime({seconds: 7 * 86_400 + 60});
-  await testClient.mine({blocks: 1});
-  const now = Number((await publicClient.getBlock()).timestamp);
-  check("cooldown elapsed", now > claimableAt, `now=${now} claimableAt=${claimableAt}`);
-
-  await jobs.settle();
-
-  const reserves = await balanceOf(arbAddress);
-  const profit = await balanceOf(BENEFICIARY);
-  check("position closed", (await arb.openRequestIds()).length === 0);
-  check("principal recycled to reserves", reserves === FUND, `${reserves}`);
-  check("profit pushed to beneficiary", profit > 0n, `${profit}`);
-  check("locked == principal + profit", locked === reserves + profit);
+  section("atomic trade");
+  await createDiscount();
+  check("no trade before whitelisting", (await trade()) === 0n);
+  await whitelist(arbAddress);
+  await checkProfit(await trade());
 
   section(failures === 0 ? "REHEARSAL PASSED" : `REHEARSAL FAILED (${failures})`);
   process.exit(failures === 0 ? 0 : 1);

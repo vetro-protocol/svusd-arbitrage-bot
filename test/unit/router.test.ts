@@ -1,6 +1,6 @@
-// EntryRouter best-venue selection, with the quote sources mocked.
+// SwapRouter best-venue selection, with the quote sources mocked.
 //
-// Covers the multi-venue logic: pick the venue with the most sVUSD out, fall back to native
+// Covers the multi-venue logic: pick the venue with the most output, fall back to native
 // Curve when an aggregator is unrouted or errors, and stamp the bot's floor as the authoritative
 // minAmountOut on the built swap regardless of venue.
 
@@ -9,14 +9,15 @@ import {describe, expect, it} from "vitest";
 import type {AggregatorAdapter, AggregatorSwap} from "../../src/aggregators.js";
 import {CURVE_ROUTER} from "../../src/constants.js";
 import type {CurveQuoter} from "../../src/curve.js";
-import {EntryRouter} from "../../src/router.js";
+import {SwapRouter} from "../../src/router.js";
+import {BUY_ROUTE} from "../../src/routes.js";
 import {RECEIVER} from "./helpers.js";
 
 const AGG_TARGET = "0x00000000000000000000000000000000000A66E5" as Address;
 
-function curveMock(sharesOut: bigint | (() => never)): CurveQuoter {
+function curveMock(amountOut: bigint | (() => never)): CurveQuoter {
   return {
-    vusdToSvusd: async () => (typeof sharesOut === "function" ? sharesOut() : sharesOut),
+    quote: async () => (typeof amountOut === "function" ? amountOut() : amountOut),
   } as unknown as CurveQuoter;
 }
 
@@ -33,22 +34,22 @@ function aggMock(name: string, quote: bigint | null | (() => never)): Aggregator
   };
 }
 
-describe("EntryRouter.bestEntry", () => {
-  it("curve-only: the best entry is the curve plan and the floor is authoritative", async () => {
-    const router = new EntryRouter(curveMock(1000n), [], 50);
-    const plan = await router.bestEntry(500n);
+describe("SwapRouter.bestSwap", () => {
+  it("curve-only: the best swap is the curve plan and the floor is authoritative", async () => {
+    const router = new SwapRouter(curveMock(1000n), [], 50);
+    const plan = await router.bestSwap(BUY_ROUTE, 500n);
     expect(plan?.venue).toBe("curve");
-    expect(plan?.sharesOut).toBe(1000n);
+    expect(plan?.amountOut).toBe(1000n);
     const swap = await plan?.build(900n, RECEIVER);
     expect(swap?.target).toBe(CURVE_ROUTER);
     expect(swap?.minAmountOut).toBe(900n);
   });
 
   it("an aggregator with more output wins and passes its calldata through", async () => {
-    const router = new EntryRouter(curveMock(1000n), [aggMock("lifi", 1100n)], 50);
-    const plan = await router.bestEntry(500n);
+    const router = new SwapRouter(curveMock(1000n), [aggMock("lifi", 1100n)], 50);
+    const plan = await router.bestSwap(BUY_ROUTE, 500n);
     expect(plan?.venue).toBe("lifi");
-    expect(plan?.sharesOut).toBe(1100n);
+    expect(plan?.amountOut).toBe(1100n);
     const swap = await plan?.build(1000n, RECEIVER);
     expect(swap?.target).toBe(AGG_TARGET);
     expect(swap?.swapCalldata).toBe("0xabcdef"); // the aggregator's calldata is carried through
@@ -56,29 +57,29 @@ describe("EntryRouter.bestEntry", () => {
   });
 
   it("an unrouted aggregator (null quote) falls back to curve", async () => {
-    const router = new EntryRouter(curveMock(1000n), [aggMock("lifi", null)], 50);
-    const plan = await router.bestEntry(500n);
+    const router = new SwapRouter(curveMock(1000n), [aggMock("lifi", null)], 50);
+    const plan = await router.bestSwap(BUY_ROUTE, 500n);
     expect(plan?.venue).toBe("curve");
-    expect(plan?.sharesOut).toBe(1000n);
+    expect(plan?.amountOut).toBe(1000n);
   });
 
   it("a throwing aggregator is dropped, curve still wins", async () => {
     const boom = aggMock("1inch", () => {
       throw new Error("api down");
     });
-    const router = new EntryRouter(curveMock(1000n), [boom], 50);
-    const plan = await router.bestEntry(500n);
+    const router = new SwapRouter(curveMock(1000n), [boom], 50);
+    const plan = await router.bestSwap(BUY_ROUTE, 500n);
     expect(plan?.venue).toBe("curve");
   });
 
   it("no venue quotes returns null", async () => {
-    const router = new EntryRouter(
+    const router = new SwapRouter(
       curveMock(() => {
         throw new Error("no route");
       }),
       [aggMock("lifi", null)],
       50,
     );
-    expect(await router.bestEntry(500n)).toBeNull();
+    expect(await router.bestSwap(BUY_ROUTE, 500n)).toBeNull();
   });
 });

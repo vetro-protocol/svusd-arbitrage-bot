@@ -1,34 +1,34 @@
 # sVUSD Arbitrage Bot
 
-A keeper bot that buys **sVUSD** below fair value on Curve, redeems it through the
-sVUSD `StakingVault` 7-day cooldown, and captures the spread. The two legs are 7
-days apart, so the trade is **non-atomic** and **capital-holding**: a custody
-contract holds the VUSD reserves and its open positions on-chain, and the bot just
-triggers the two actions. It is **VUSD-native** (VUSD in, VUSD out).
+A keeper bot that buys **sVUSD** below its value and redeems it to **USDC**, all in one transaction. A
+flash loan pays for the trade, so the bot needs no reserves. If the trade does not make a profit, the
+transaction reverts.
 
 ## How it works
 
-sVUSD is an ERC4626 `StakingVault` over VUSD with a request/claim cooldown:
-
 | Step | Call | Notes |
 | --- | --- | --- |
-| 1. Buy | Curve `VUSD → crvUSD → sVUSD` | sVUSD trades below its `previewRedeem` fair value. |
-| 2. Request | `requestRedeem(shares, owner)` | Locks the VUSD payout at the current rate for the cooldown. |
-| 3. Wait | (no call) | 7-day cooldown (admin-settable). |
-| 4. Settle | `claimWithdraw(requestId, receiver)` | Pays out the locked VUSD; principal recycles as reserves, profit goes to the beneficiary. |
+| 1. Borrow | `Morpho.flashLoan` | USDC. No fee. |
+| 2. Buy | Curve `USDC → crvUSD → sVUSD` | sVUSD must trade below its value. |
+| 3. Unstake | `StakingVault.redeem` | sVUSD → VUSD. The vault must whitelist the contract. |
+| 4. Redeem | `Gateway.redeem` | VUSD → USDC, less the redeem fee. The Gateway must whitelist the contract. |
+| 5. Repay | Morpho takes back the loan | The profit goes to the beneficiary. |
 
-Because the redeem rate is snapshotted at request time, the profit is fixed the
-moment you buy, and the contract enforces it at entry. The only sVUSD pool is thin
-(~$43k), so price impact caps trade size to roughly 5k-10k VUSD per trade.
+The sVUSD pool is thin, so price impact limits the trade size.
 
-## Custody
+## Contract
 
-The `SVusdArbitrage` contract holds the VUSD reserves and open positions. The
-keeper key only triggers guarded actions and can never move funds out; withdrawals
-are owner-only. Swaps are passed in as pre-built calldata to any external venue
-(never the vault, reserve token, or the contract itself): the approval is scoped to
-the swap input and reset to 0, the buy must deliver sVUSD past a floor, and the
-payout must clear the profit floor, so a compromised keeper cannot net funds out.
+[`Arbitrage`](contracts/Arbitrage.sol) is immutable.
+
+- **Keeper:** can only trade. Each trade must make at least `minProfitBps`.
+- **Owner:** controls keepers, beneficiary, `minProfitBps` and `sweep`.
+- **Swaps** are calldata that the keeper supplies. They cannot target the vault, VUSD, USDC, the
+  Gateway, Morpho or the contract itself.
+
+**Risk to know:** the contract can skip the vault cooldown. A stolen keeper key can use a hostile swap
+target to sell its own sVUSD to the contract, and so skip the cooldown too. It must pay at least
+`minProfitBps` each time, so keep `minProfitBps > 0`. To stop it, remove the keeper or the whitelist
+entries.
 
 ## Quick start (dry-run monitor)
 
@@ -41,7 +41,8 @@ npm run dev
 
 The monitor quotes the real pools each tick and flags profitable opportunities; it
 never submits a transaction. `npm run typecheck` and `npm run build` must pass, and
-`forge test` runs the contract's fork suite against mainnet.
+`forge test` runs the contract's fork suite against mainnet. `npm run rehearse` runs the full
+bot against an anvil fork.
 
 ## Deploy (Render)
 
@@ -52,7 +53,7 @@ that runs the poll loop and serves `GET /status` for the health check.
   pinned to `1` and must stay there; a second instance would double-broadcast on
   the same nonce.
 - **Health check.** `/status` returns `200` with a JSON snapshot (mode, tick count,
-  open positions, last error) while the loop is live, and `503` if a tick hangs, so
+  last error) while the loop is live, and `503` if a tick hangs, so
   Render restarts a stalled keeper. The body carries no key or RPC URL, so it is
   safe on the public URL.
 - **Secrets** (`ETHEREUM_RPC_URL`, `PRIVATE_KEY`) are `sync:false`: set them in the Render

@@ -1,12 +1,11 @@
-import {type Account, formatEther, formatGwei, type Hash, type PublicClient} from "viem";
+import {type Account, formatGwei, type Hash, type PublicClient} from "viem";
 import type {Config} from "./config.js";
 import {perGasWei} from "./gas.js";
 import {errorSummary} from "./redact.js";
 
 /**
  * The single choke point every state-changing call passes through. In order it:
- * honors PAUSED, enforces the per-tx VUSD spend ceiling, enforces the gas cap,
- * simulates (so a revert is never broadcast), and only then, in TX_MODE=live
+ * honors PAUSED, enforces the gas cap, simulates (so a revert is never broadcast), and only then, in TX_MODE=live
  * with an account, broadcasts. Anything short of that logs and returns without
  * touching the chain.
  */
@@ -14,17 +13,9 @@ export interface TxPlan {
   label: string;
   simulate: () => Promise<unknown>;
   send: () => Promise<Hash>;
-  /** VUSD this call spends (base units), checked against the ceiling. Omit for non-spending calls (settle). */
-  spendVusd?: bigint;
 }
 
-export type ExecStatus =
-  | "sent"
-  | "simulated"
-  | "skipped-paused"
-  | "skipped-spend-cap"
-  | "skipped-gas-cap"
-  | "revert";
+export type ExecStatus = "sent" | "simulated" | "skipped-paused" | "skipped-gas-cap" | "revert";
 
 export interface ExecOutcome {
   status: ExecStatus;
@@ -52,12 +43,6 @@ export class Executor {
     if (this.config.paused) {
       this.log(plan.label, "PAUSED, not broadcasting");
       return {status: "skipped-paused"};
-    }
-
-    if (plan.spendVusd != null && plan.spendVusd > this.config.maxTxSpendVusd) {
-      const detail = `spend ${formatEther(plan.spendVusd)} VUSD > ceiling ${formatEther(this.config.maxTxSpendVusd)} VUSD`;
-      this.log(plan.label, `skip: ${detail}`);
-      return {status: "skipped-spend-cap", detail};
     }
 
     const gwei = await this.gasPriceGwei();
