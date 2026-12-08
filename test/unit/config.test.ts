@@ -49,6 +49,12 @@ describe("loadConfig defaults", () => {
   });
 });
 
+describe("loadConfig health window", () => {
+  it("defaults to more than the receipt timeout", () => {
+    expect(loadWith({}).healthStaleMs).toBe(300_000);
+  });
+});
+
 describe("loadConfig bounded knobs", () => {
   it("caps slippage at 20% (2000 bps)", () => {
     expect(loadWith({SLIPPAGE_BPS: "2000"}).slippageBps).toBe(2000);

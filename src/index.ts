@@ -100,14 +100,13 @@ async function main() {
   const mode = jobs
     ? `${cfg.txMode.toUpperCase()}${cfg.paused ? " (PAUSED)" : ""}`
     : "DRY-RUN (monitor-only)";
-  // The gate reads the live on-chain floor each tick, so show that rather than the env
-  // fallback it ignores whenever a contract is wired.
-  let floor = `${cfg.minProfitBps} bps (env fallback)`;
+  // The gate ignores the env floor whenever a contract is wired.
+  let floor = `${cfg.minProfitBps} bps (env; no contract set)`;
   if (arb) {
     try {
       floor = `${Number(await arb.minProfitBps())} bps (on-chain)`;
     } catch {
-      floor = `${cfg.minProfitBps} bps (env fallback; on-chain read failed)`;
+      floor = "unknown (on-chain read failed; no scan until it works)";
     }
   }
   banner(mode, cfg, floor);

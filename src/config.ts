@@ -14,12 +14,12 @@ export interface Config {
   privateKey?: string;
   /** Deployed contract the bot drives: env override, else the constants default; unset only pre-deploy. */
   arbitrageAddress?: string;
-  /** Slippage tolerance applied to the swap quote to set the swap's minAmountOut, in bps. */
+  /** Discount of the quoted output AND of the quoted profit, in bps. The profit floor is the tighter one. */
   slippageBps: number;
 
   /**
-   * Fallback profit floor (bps of the flash loan) for the rare case the on-chain floor can't be read.
-   * The bot reads the deployed `minProfitBps` live each tick, so the gate tracks the on-chain floor.
+   * Profit floor (bps of the flash loan), used only when no contract address is set. With a
+   * contract, the bot reads its `minProfitBps` each tick, and does not scan if that read fails.
    */
   minProfitBps: number;
   /** Measured gas units for one trade; the live gas cost scales it. */
@@ -42,6 +42,9 @@ export interface Config {
   /** Idle window before /status reports 503; must exceed the slowest tick (a live tx mining). */
   healthStaleMs: number;
 }
+
+/** Above viem's 180 s receipt timeout, so that a pending trade does not cause a restart. */
+const MIN_HEALTH_STALE_MS = 300_000;
 
 /** 32-byte hex, with or without the 0x prefix. */
 const PRIVATE_KEY_HEX = /^(0x)?[0-9a-fA-F]{64}$/;
@@ -126,7 +129,7 @@ export function loadConfig(): Config {
     maxGasPriceGwei: env.MAX_GAS_PRICE_GWEI,
     pollIntervalMs: env.POLL_INTERVAL_MS,
     port: env.PORT,
-    healthStaleMs: env.HEALTH_STALE_MS ?? Math.max(env.POLL_INTERVAL_MS * 5, 120_000),
+    healthStaleMs: env.HEALTH_STALE_MS ?? Math.max(env.POLL_INTERVAL_MS * 5, MIN_HEALTH_STALE_MS),
     enableAggregators: env.ENABLE_AGGREGATORS,
     oneinchApiKey: env.ONEINCH_API_KEY,
     lifiApiKey: env.LIFI_API_KEY,

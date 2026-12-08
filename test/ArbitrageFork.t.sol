@@ -562,26 +562,47 @@ abstract contract ArbitrageForkTest is ArbitrageTestBase {
                                   ADMIN
     //////////////////////////////////////////////////////////////*/
 
-    function test_constructor_revertsIfAddressIsZero() public {
+    function test_constructor_revertsIfStakingVaultIsZero() public {
+        // when / then
         vm.expectRevert(Arbitrage.AddressIsZero.selector);
         new Arbitrage(IStakingVault(address(0)), MORPHO, beneficiary, keeper, owner, 0);
+    }
+
+    function test_constructor_revertsIfMorphoIsZero() public {
+        // when / then
         vm.expectRevert(Arbitrage.AddressIsZero.selector);
         new Arbitrage(stakingVault, IMorpho(address(0)), beneficiary, keeper, owner, 0);
+    }
+
+    function test_constructor_revertsIfBeneficiaryIsZero() public {
+        // when / then
         vm.expectRevert(Arbitrage.AddressIsZero.selector);
         new Arbitrage(stakingVault, MORPHO, address(0), keeper, owner, 0);
+    }
+
+    function test_constructor_revertsIfKeeperIsZero() public {
+        // when / then
         vm.expectRevert(Arbitrage.AddressIsZero.selector);
         new Arbitrage(stakingVault, MORPHO, beneficiary, address(0), owner, 0);
     }
 
-    function test_keepers_addAndRemove() public {
-        vm.startPrank(owner);
-
+    function test_addKeeper_addsKeeper() public {
+        // when
+        vm.prank(owner);
         arbitrage.addKeeper(stranger);
+
+        // then
         assertTrue(arbitrage.isKeeper(stranger));
         assertEq(arbitrage.getKeepers().length, 2);
+    }
 
-        arbitrage.removeKeeper(stranger);
-        assertFalse(arbitrage.isKeeper(stranger));
+    function test_removeKeeper_removesKeeper() public {
+        // when
+        vm.prank(owner);
+        arbitrage.removeKeeper(keeper);
+
+        // then
+        assertFalse(arbitrage.isKeeper(keeper));
     }
 
     function test_addKeeper_revertsIfAlreadyAdded() public {

@@ -31,7 +31,7 @@ npm run typecheck && npm test && npm run rehearse
 
 export STAKING_VAULT=0x476310E34D2810f7d79C43A74E4D79405bd7a925   # sVUSD
 export BENEFICIARY=0x... KEEPER=0x... OWNER=0x...
-export MIN_PROFIT_BPS=30   # keep > 0
+export DEPLOY_MIN_PROFIT_BPS=30   # must be > 0
 forge script script/Deploy.s.sol:Deploy --rpc-url "$ETHEREUM_RPC_URL"
 ```
 

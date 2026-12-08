@@ -11,20 +11,23 @@ import {IStakingVault} from "../contracts/interfaces/IStakingVault.sol";
 /// @notice Deploy one Arbitrage instance. See DEPLOY.md.
 ///
 /// Env inputs:
-///   STAKING_VAULT   vault to arbitrage (e.g. sVUSD)
-///   BENEFICIARY     cold Safe that receives the profit
-///   KEEPER          hot bot EOA
-///   OWNER           governance Safe
-///   MIN_PROFIT_BPS  profit floor in bps (optional, default 30)
+///   STAKING_VAULT          vault to arbitrage (e.g. sVUSD)
+///   BENEFICIARY            cold Safe that receives the profit
+///   KEEPER                 hot bot EOA
+///   OWNER                  governance Safe
+///   DEPLOY_MIN_PROFIT_BPS  profit floor in bps (optional, default 30). Not MIN_PROFIT_BPS, which is for the bot
 contract Deploy is Script {
     IMorpho constant MORPHO = IMorpho(0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb);
+
+    error MinProfitBpsIsZero();
 
     function run() external returns (Arbitrage _arbitrage) {
         address _stakingVault = vm.envAddress("STAKING_VAULT");
         address _beneficiary = vm.envAddress("BENEFICIARY");
         address _keeper = vm.envAddress("KEEPER");
         address _owner = vm.envAddress("OWNER");
-        uint256 _minProfitBps = vm.envOr("MIN_PROFIT_BPS", uint256(30));
+        uint256 _minProfitBps = vm.envOr("DEPLOY_MIN_PROFIT_BPS", uint256(30));
+        if (_minProfitBps == 0) revert MinProfitBpsIsZero();
 
         vm.broadcast();
         _arbitrage = new Arbitrage({

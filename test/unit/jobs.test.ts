@@ -18,6 +18,7 @@ const SWAP = {
 
 beforeEach(() => {
   vi.spyOn(console, "log").mockImplementation(() => {});
+  vi.spyOn(console, "warn").mockImplementation(() => {});
 });
 
 function opp(over: Partial<Opportunity> = {}): Opportunity {
@@ -99,5 +100,99 @@ describe("Jobs.execute", () => {
     const {jobs, executor} = harness({fresh});
     await jobs.execute([opp()], 30, 0n);
     expect(executor.run).not.toHaveBeenCalled();
+  });
+
+  it("never sets the profit floor below the gas cost", async () => {
+    // given
+    const {jobs, arb} = harness({fresh: opp({grossProfit: 10_000_000n})});
+
+    // when
+    await jobs.execute([opp()], 30, 9_990_000n);
+
+    // then
+    expect(arb.execute.mock.lastCall?.[4]).toBe(9_990_000n);
+  });
+
+  it("tries the next candidate after a revert in simulation", async () => {
+    // given
+    const {jobs, executor, monitor} = harness();
+    executor.run.mockResolvedValueOnce({status: "revert"});
+
+    // when
+    await jobs.execute([opp({amountIn: 1n}), opp({amountIn: 2n})], 30, 0n);
+
+    // then
+    expect(monitor.evaluate.mock.calls.map((c) => c[1])).toEqual([1n, 2n]);
+    expect(executor.run).toHaveBeenCalledTimes(2);
+  });
+
+  it("tries the other direction when one is not whitelisted", async () => {
+    // given
+    const {jobs, executor, monitor} = harness();
+    monitor.canExecute.mockResolvedValueOnce(false);
+
+    // when
+    await jobs.execute([opp(), opp({direction: "mintAndSell"})], 30, 0n);
+
+    // then
+    expect(executor.run).toHaveBeenCalledWith(
+      expect.objectContaining({label: expect.stringContaining("mintAndSell")}),
+    );
+  });
+
+  it("tries the next candidate when the fresh quote is not profitable", async () => {
+    // given
+    const {jobs, executor, monitor} = harness();
+    monitor.evaluate.mockResolvedValueOnce(opp({profitable: false}));
+
+    // when
+    await jobs.execute([opp(), opp()], 30, 0n);
+
+    // then
+    expect(executor.run).toHaveBeenCalledTimes(1);
+  });
+
+  it("tries the next candidate when the swap build fails", async () => {
+    // given
+    const {jobs, executor, monitor} = harness();
+    const build = vi.fn().mockRejectedValue(new Error("down"));
+    monitor.evaluate.mockResolvedValueOnce(opp({plan: {venue: "lifi", amountOut: 1n, build}}));
+
+    // when
+    await jobs.execute([opp(), opp()], 30, 0n);
+
+    // then
+    expect(executor.run).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    {status: "sent", hash: "0x1"},
+    {status: "revert", hash: "0x1"},
+    {status: "simulated", hash: undefined},
+    {status: "skipped-paused", hash: undefined},
+    {status: "skipped-gas-cap", hash: undefined},
+  ])("stops after the outcome $status (hash $hash)", async (outcome) => {
+    // given
+    const {jobs, executor} = harness();
+    executor.run.mockResolvedValue(outcome);
+
+    // when
+    await jobs.execute([opp(), opp()], 30, 0n);
+
+    // then
+    expect(executor.run).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops when the executor throws, because a trade may be pending", async () => {
+    // given
+    const {jobs, executor} = harness();
+    executor.run.mockRejectedValue(new Error("receipt timeout"));
+
+    // when
+    const result = jobs.execute([opp(), opp()], 30, 0n);
+
+    // then
+    await expect(result).rejects.toThrow("receipt timeout");
+    expect(executor.run).toHaveBeenCalledTimes(1);
   });
 });

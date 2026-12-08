@@ -3,6 +3,7 @@ pragma solidity 0.8.30;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {Address} from "@openzeppelin/contracts/utils/Address.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {Ownable, Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
@@ -20,6 +21,7 @@ import {IStakingVault} from "./interfaces/IStakingVault.sol";
 /// @dev Deploy one instance for each staking vault. To buy and redeem, the vault and the Gateway must both whitelist
 ///      the instance for instant redemptions. Between transactions it holds at most the shares that a sale left over.
 contract Arbitrage is IMorphoFlashLoanCallback, Ownable2Step, ReentrancyGuardTransient {
+    using Address for address;
     using SafeERC20 for IERC20;
     using EnumerableSet for EnumerableSet.AddressSet;
 
@@ -177,9 +179,11 @@ contract Arbitrage is IMorphoFlashLoanCallback, Ownable2Step, ReentrancyGuardTra
 
         underlying_.forceApprove(address(_gw), amount_);
         uint256 _peggedAmount = _gw.deposit(address(underlying_), amount_, 0, address(this));
+        underlying_.forceApprove(address(_gw), 0);
 
         IERC20(peggedToken).forceApprove(address(stakingVault), _peggedAmount);
         _shares = stakingVault.deposit(_peggedAmount, address(this));
+        IERC20(peggedToken).forceApprove(address(stakingVault), 0);
     }
 
     /// @dev Shares -> pegged token -> underlying
@@ -195,21 +199,11 @@ contract Arbitrage is IMorphoFlashLoanCallback, Ownable2Step, ReentrancyGuardTra
         uint256 _balanceBefore = tokenOut_.balanceOf(address(this));
 
         tokenIn_.forceApprove(params_.approveTarget, amountIn_);
-        _call(params_.target, params_.swapCalldata);
+        params_.target.functionCall(params_.swapCalldata);
         tokenIn_.forceApprove(params_.approveTarget, 0);
 
         _amountOut = tokenOut_.balanceOf(address(this)) - _balanceBefore;
         if (_amountOut < params_.minAmountOut) revert InsufficientOutput(_amountOut, params_.minAmountOut);
-    }
-
-    /// @dev Call `target_` and bubble up its revert
-    function _call(address target_, bytes memory data_) private {
-        (bool _success, bytes memory _result) = target_.call(data_);
-        if (!_success) {
-            assembly {
-                revert(add(_result, 32), mload(_result))
-            }
-        }
     }
 
     /// @dev The swap is an arbitrary call from a whitelisted account. If it could reach the vault, one `approve` would
