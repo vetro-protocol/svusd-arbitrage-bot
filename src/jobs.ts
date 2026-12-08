@@ -19,13 +19,18 @@ export class Jobs {
   async execute(opps: Opportunity[], minProfitBps: number, gasCost: bigint): Promise<void> {
     const candidate = opps.find((o) => o.profitable);
     if (!candidate) return;
-    if (!(await this.monitor.canExecute(this.arb.address))) {
+    if (!(await this.monitor.canExecute(candidate.direction, this.arb.address))) {
       console.log("  contract is not whitelisted on the vault and the Gateway; not executing");
       return;
     }
 
     // The tick's quote may be stale: quote again, and bail unless it STILL clears the full gate.
-    const fresh = await this.monitor.evaluate(candidate.amountIn, minProfitBps, gasCost);
+    const fresh = await this.monitor.evaluate(
+      candidate.direction,
+      candidate.amountIn,
+      minProfitBps,
+      gasCost,
+    );
     if (!fresh?.profitable) return;
 
     // Both floors are a tight discount of the fresh quote, so a sandwich can only push the fill
@@ -35,9 +40,9 @@ export class Jobs {
     const minProfit = (fresh.grossProfit * tolerance) / 10_000n;
 
     const swap = await fresh.plan.build(minAmountOut, this.arb.address);
-    const tx = this.arb.execute(fresh.amountIn, swap, minProfit);
+    const tx = this.arb.execute(fresh.direction, fresh.amountIn, swap, minProfit);
     await this.executor.run({
-      label: `buyAndRedeem ${formatUnits(fresh.amountIn, USDC_DECIMALS)} USDC via ${fresh.plan.venue}`,
+      label: `${fresh.direction} ${formatUnits(fresh.amountIn, USDC_DECIMALS)} USDC via ${fresh.plan.venue}`,
       simulate: tx.simulate,
       send: tx.send,
     });

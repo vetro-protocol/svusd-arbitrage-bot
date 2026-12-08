@@ -22,6 +22,12 @@ const CASES = [
 ] as const;
 
 describe("StakingVault", () => {
+  it("previewDeposit forwards the assets", async () => {
+    const {client, readContract} = clientWith({previewDeposit: 990n});
+    expect(await new StakingVault(RECEIVER, client).previewDeposit(1_000n)).toBe(990n);
+    expect(readContract).toHaveBeenCalledWith(expect.objectContaining({args: [1_000n]}));
+  });
+
   it("previewRedeem forwards the shares", async () => {
     const {client, readContract} = clientWith({previewRedeem: 1_010n});
     expect(await new StakingVault(RECEIVER, client).previewRedeem(1_000n)).toBe(1_010n);
@@ -43,6 +49,12 @@ describe("StakingVault", () => {
 });
 
 describe("Gateway", () => {
+  it("previewDeposit forwards the token and amount", async () => {
+    const {client, readContract} = clientWith({previewDeposit: 999n});
+    expect(await new Gateway(RECEIVER, client).previewDeposit(ARB, 1_000n)).toBe(999n);
+    expect(readContract).toHaveBeenCalledWith(expect.objectContaining({args: [ARB, 1_000n]}));
+  });
+
   it("previewRedeem forwards the token and amount", async () => {
     const {client, readContract} = clientWith({previewRedeem: 999n});
     expect(await new Gateway(RECEIVER, client).previewRedeem(ARB, 1_000n)).toBe(999n);

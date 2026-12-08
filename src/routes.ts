@@ -34,3 +34,12 @@ export const BUY_ROUTE: SwapRoute = {
     {pool: CRVUSD_SVUSD_POOL, i: 0, j: 1, tokenOut: SVUSD_ADDRESS, ...PLAIN_POOL},
   ],
 };
+
+export const SELL_ROUTE: SwapRoute = {
+  tokenIn: SVUSD_ADDRESS,
+  tokenOut: USDC_ADDRESS,
+  hops: [
+    {pool: CRVUSD_SVUSD_POOL, i: 1, j: 0, tokenOut: CRVUSD_ADDRESS, ...PLAIN_POOL},
+    {pool: USDC_CRVUSD_POOL, i: 1, j: 0, tokenOut: USDC_ADDRESS, ...PLAIN_POOL},
+  ],
+};

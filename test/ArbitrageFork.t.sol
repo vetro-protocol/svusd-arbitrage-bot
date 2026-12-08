@@ -12,11 +12,13 @@ import {IMorpho} from "../contracts/interfaces/IMorpho.sol";
 import {IStakingVault} from "../contracts/interfaces/IStakingVault.sol";
 
 interface IVaultAdmin {
+    function previewDeposit(uint256 assets_) external view returns (uint256);
     function previewRedeem(uint256 shares_) external view returns (uint256);
     function updateInstantWithdrawWhitelist(address account_, bool status_) external;
 }
 
 interface IGatewayAdmin {
+    function previewDeposit(address tokenIn_, uint256 amountIn_) external view returns (uint256);
     function previewRedeem(address tokenOut_, uint256 peggedTokenIn_) external view returns (uint256);
     function addToInstantRedeemWhitelist(address account_) external;
     function removeFromInstantRedeemWhitelist(address account_) external;
@@ -142,7 +144,7 @@ contract ArbitrageForkTest is ArbitrageTestBase {
 
         // when
         vm.expectEmit(address(arbitrage));
-        emit Arbitrage.ArbitrageExecuted(AMOUNT, _expected);
+        emit Arbitrage.ArbitrageExecuted(Arbitrage.Direction.BuyAndRedeem, AMOUNT, _expected);
         uint256 _profit = _execute(_params, 0);
 
         // then
@@ -354,6 +356,180 @@ contract ArbitrageForkTest is ArbitrageTestBase {
         // then
         vm.expectRevert(ReentrancyGuardTransient.ReentrancyGuardReentrantCall.selector);
         _execute(_swapParams(address(_reentrant), address(_reentrant), _data), 0);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                              MINT AND SELL
+    //////////////////////////////////////////////////////////////*/
+
+    function _mintedShares() private view returns (uint256) {
+        uint256 _pegged = IGatewayAdmin(gateway).previewDeposit(address(USDC), AMOUNT);
+        return IVaultAdmin(address(SVUSD)).previewDeposit(_pegged);
+    }
+
+    /// @dev Sell `shares_` for `amountOut_`
+    function _sell(uint256 shares_, uint256 amountOut_) private returns (Arbitrage.SwapParams memory) {
+        deal(address(USDC), address(router), amountOut_);
+        return _swapParams(
+            address(router), address(router), abi.encodeCall(StubRouter.swap, (SVUSD, shares_, USDC, amountOut_))
+        );
+    }
+
+    function _mintAndSell(Arbitrage.SwapParams memory sell_, uint256 minProfit_) private returns (uint256) {
+        vm.prank(keeper);
+        return arbitrage.mintAndSell(AMOUNT, sell_, minProfit_);
+    }
+
+    function test_mintAndSell_sendsProfitToBeneficiary() public {
+        // given
+        uint256 _expected = AMOUNT / 20;
+        Arbitrage.SwapParams memory _params = _sell(_mintedShares(), AMOUNT + _expected);
+
+        // when
+        vm.expectEmit(address(arbitrage));
+        emit Arbitrage.ArbitrageExecuted(Arbitrage.Direction.MintAndSell, AMOUNT, _expected);
+        uint256 _profit = _mintAndSell(_params, _expected);
+
+        // then
+        assertEq(_profit, _expected);
+        assertEq(USDC.balanceOf(beneficiary), _expected);
+    }
+
+    function test_mintAndSell_leavesNoTokensOrApprovals() public {
+        // when
+        _mintAndSell(_sell(_mintedShares(), AMOUNT * 2), 0);
+
+        // then
+        assertEq(USDC.balanceOf(address(arbitrage)), 0);
+        assertEq(SVUSD.balanceOf(address(arbitrage)), 0);
+        assertEq(arbitrage.VUSD().balanceOf(address(arbitrage)), 0);
+        assertEq(USDC.allowance(address(arbitrage), gateway), 0);
+        assertEq(USDC.allowance(address(arbitrage), address(MORPHO)), 0);
+        assertEq(arbitrage.VUSD().allowance(address(arbitrage), address(SVUSD)), 0);
+    }
+
+    function test_mintAndSell_keepsUnsoldSharesForSweep() public {
+        // given
+        uint256 _unsold = 100;
+
+        // when
+        _mintAndSell(_sell(_mintedShares() - _unsold, AMOUNT * 2), 0);
+
+        // then
+        assertEq(SVUSD.balanceOf(address(arbitrage)), _unsold);
+        assertEq(SVUSD.allowance(address(arbitrage), address(router)), 0);
+    }
+
+    function test_mintAndSell_doesNotNeedWhitelist() public {
+        // given
+        vm.startPrank(GOVERNOR);
+        IVaultAdmin(address(SVUSD)).updateInstantWithdrawWhitelist(address(arbitrage), false);
+        IGatewayAdmin(gateway).removeFromInstantRedeemWhitelist(address(arbitrage));
+        vm.stopPrank();
+
+        // when
+        uint256 _profit = _mintAndSell(_sell(_mintedShares(), AMOUNT * 2), 0);
+
+        // then
+        assertEq(_profit, AMOUNT);
+    }
+
+    function test_mintAndSell_revertsIfSaleUsesExistingShares() public {
+        // given
+        uint256 _minted = _mintedShares();
+        deal(address(SVUSD), address(arbitrage), _minted);
+        Arbitrage.SwapParams memory _params = _sell(_minted + 1, AMOUNT * 2);
+
+        // then
+        vm.expectRevert(
+            abi.encodeWithSignature(
+                "ERC20InsufficientAllowance(address,uint256,uint256)", address(router), _minted, _minted + 1
+            )
+        );
+        _mintAndSell(_params, 0);
+    }
+
+    function test_mintAndSell_revertsIfProfitIsBelowMinProfit() public {
+        uint256 _amountOut = AMOUNT + AMOUNT / 20;
+        Arbitrage.SwapParams memory _params = _sell(_mintedShares(), _amountOut);
+
+        vm.expectRevert(abi.encodeWithSelector(Arbitrage.InsufficientProfit.selector, AMOUNT / 20, AMOUNT / 20 + 1));
+        _mintAndSell(_params, AMOUNT / 20 + 1);
+    }
+
+    function test_mintAndSell_revertsIfProfitIsBelowMinProfitBps() public {
+        _updateMinProfitBps(1_000);
+        Arbitrage.SwapParams memory _params = _sell(_mintedShares(), AMOUNT + AMOUNT / 20);
+
+        vm.expectRevert(abi.encodeWithSelector(Arbitrage.InsufficientProfit.selector, AMOUNT / 20, AMOUNT / 10));
+        _mintAndSell(_params, 0);
+    }
+
+    function test_mintAndSell_revertsIfLossWouldUseExistingBalance() public {
+        // given
+        _updateMinProfitBps(0);
+        deal(address(USDC), address(arbitrage), AMOUNT);
+        Arbitrage.SwapParams memory _params = _sell(_mintedShares(), AMOUNT / 2);
+
+        // then
+        vm.expectRevert(abi.encodeWithSelector(Arbitrage.InsufficientProfit.selector, AMOUNT / 2, AMOUNT));
+        _mintAndSell(_params, 0);
+    }
+
+    function test_mintAndSell_revertsIfOutputIsBelowMinAmountOut() public {
+        Arbitrage.SwapParams memory _params = _sell(_mintedShares(), AMOUNT * 2);
+        _params.minAmountOut = AMOUNT * 2 + 1;
+
+        vm.expectRevert(abi.encodeWithSelector(Arbitrage.InsufficientOutput.selector, AMOUNT * 2, AMOUNT * 2 + 1));
+        _mintAndSell(_params, 0);
+    }
+
+    function test_mintAndSell_revertsIfTargetIsProtected() public {
+        address[6] memory _targets = _protectedTargets();
+        for (uint256 i; i < _targets.length; ++i) {
+            vm.expectRevert(abi.encodeWithSelector(Arbitrage.ProtectedSwapTarget.selector, _targets[i]));
+            _mintAndSell(_swapParams(_targets[i], address(router), ""), 0);
+        }
+    }
+
+    function test_mintAndSell_revertsIfCallerIsNotKeeper() public {
+        Arbitrage.SwapParams memory _params = _sell(_mintedShares(), AMOUNT * 2);
+
+        vm.prank(owner);
+        vm.expectRevert(Arbitrage.CallerIsNotKeeper.selector);
+        arbitrage.mintAndSell(AMOUNT, _params, 0);
+    }
+
+    function test_mintAndSell_revertsOnReentrancy() public {
+        // given: the router is a keeper, so that the call gets to the reentrancy guard
+        ReentrantRouter _reentrant = new ReentrantRouter();
+        vm.prank(owner);
+        arbitrage.addKeeper(address(_reentrant));
+        bytes memory _data = abi.encodeCall(ReentrantRouter.swap, (arbitrage));
+
+        // then
+        vm.expectRevert(ReentrancyGuardTransient.ReentrancyGuardReentrantCall.selector);
+        _mintAndSell(_swapParams(address(_reentrant), address(_reentrant), _data), 0);
+    }
+
+    function testFuzz_mintAndSell_neverLowersBalances(uint256 sold_, uint256 amountOut_, uint256 balance_) public {
+        // given
+        uint256 _minted = _mintedShares();
+        sold_ = bound(sold_, 0, 2 * _minted);
+        amountOut_ = bound(amountOut_, 0, 2 * AMOUNT);
+        balance_ = bound(balance_, 0, AMOUNT);
+        _updateMinProfitBps(0);
+        deal(address(USDC), address(arbitrage), balance_);
+        deal(address(SVUSD), address(arbitrage), _minted);
+        Arbitrage.SwapParams memory _params = _sell(sold_, amountOut_);
+
+        // when
+        vm.prank(keeper);
+        try arbitrage.mintAndSell(AMOUNT, _params, 0) {} catch {}
+
+        // then
+        assertEq(USDC.balanceOf(address(arbitrage)), balance_);
+        assertGe(SVUSD.balanceOf(address(arbitrage)), _minted);
     }
 
     /*//////////////////////////////////////////////////////////////

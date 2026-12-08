@@ -1,20 +1,25 @@
 # sVUSD Arbitrage Bot
 
-A keeper bot that buys **sVUSD** below its value and redeems it to **USDC**, all in one transaction. A
-flash loan pays for the trade, so the bot needs no reserves. If the trade does not make a profit, the
-transaction reverts.
+A keeper bot that arbitrages **sVUSD** between its value and its Curve price,
+in one transaction. A flash loan of **USDC** pays for the trade, so the bot needs no
+reserves. If the trade does not make a profit, the transaction reverts.
 
 ## How it works
 
-| Step | Call | Notes |
-| --- | --- | --- |
-| 1. Borrow | `Morpho.flashLoan` | USDC. No fee. |
-| 2. Buy | Curve `USDC → crvUSD → sVUSD` | sVUSD must trade below its value. |
-| 3. Unstake | `StakingVault.redeem` | sVUSD → VUSD. The vault must whitelist the contract. |
-| 4. Redeem | `Gateway.redeem` | VUSD → USDC, less the redeem fee. The Gateway must whitelist the contract. |
-| 5. Repay | Morpho takes back the loan | The profit goes to the beneficiary. |
+Each trade borrows USDC from Morpho (no fee), repays it, and sends the profit to the beneficiary. Each
+tick, the bot quotes both directions:
 
-The sVUSD pool is thin, so price impact limits the trade size.
+| sVUSD price | Function | Steps |
+| --- | --- | --- |
+| Below value | `buyAndRedeem` | Buy sVUSD on Curve → `StakingVault.redeem` → `Gateway.redeem` |
+| Above value | `mintAndSell` | `Gateway.deposit` → `StakingVault.deposit` → sell sVUSD on Curve |
+
+- `buyAndRedeem` needs instant redemptions, so the vault and the Gateway must both whitelist the contract.
+  `mintAndSell` needs no whitelist.
+- `mintAndSell` leaves a very small quantity of sVUSD (0.1 bps of the trade) in the contract. The owner
+  can `sweep` it. Vault yield changes the number of shares that a deposit mints, so the bot cannot know
+  the exact number before it sends the transaction.
+- The sVUSD pool is thin, so price impact limits the trade size.
 
 ## Contract
 

@@ -18,7 +18,7 @@ The new bot cannot settle the positions of the old contract
 | --- | --- | --- |
 | `OWNER` | a Safe | `sweep`, `addKeeper`/`removeKeeper`, `updateBeneficiary`, `updateMinProfitBps` |
 | `BENEFICIARY` | a Safe | receives the profit |
-| `KEEPER` | the bot's hot EOA | `buyAndRedeem` only |
+| `KEEPER` | the bot's hot EOA | `buyAndRedeem` and `mintAndSell` only |
 | deployer | an EOA with gas | none |
 
 Never make the keeper the owner: assume that the hot key can be stolen.
@@ -45,7 +45,7 @@ forge script script/Deploy.s.sol:Deploy --rpc-url "$ETHEREUM_RPC_URL" \
 
 ## 4. Whitelist (governance)
 
-The bot does not trade until both are done:
+`mintAndSell` works immediately. `buyAndRedeem` does not work until both are done:
 
 | Caller | Call |
 | --- | --- |

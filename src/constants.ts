@@ -9,7 +9,7 @@ export const CRVUSD_ADDRESS: Address = "0xf939E0A03FB07F59A73314E73794Be0E57ac1b
 export const USDC_ADDRESS: Address = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48";
 export const USDC_DECIMALS = 6;
 
-/** Vetro Gateway: VUSD -> USDC. */
+/** Vetro Gateway: VUSD <-> USDC. */
 export const GATEWAY_ADDRESS: Address = "0xDaD503f8B9d42bb7af3AfC588358D30163e4416F";
 
 /** Chainlink ETH/USD feed (8 decimals), to price gas. */

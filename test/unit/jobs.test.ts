@@ -21,6 +21,7 @@ beforeEach(() => {
 
 function opp(over: Partial<Opportunity> = {}): Opportunity {
   return {
+    direction: "buyAndRedeem",
     amountIn: 1_000_000_000n,
     amountOut: 1_010_000_000n,
     grossProfit: 10_000_000n,
@@ -51,26 +52,27 @@ function harness(opts: {fresh?: Opportunity | null; canExecute?: boolean} = {}) 
 
 describe("Jobs.execute", () => {
   it("quotes the best candidate again and sends it with discounted floors", async () => {
-    const fresh = opp();
+    const fresh = opp({direction: "mintAndSell"});
     const {jobs, arb, executor, monitor} = harness({fresh});
     await jobs.execute([fresh], 30, 5n);
 
-    expect(monitor.evaluate).toHaveBeenCalledWith(1_000_000_000n, 30, 5n);
+    expect(monitor.evaluate).toHaveBeenCalledWith("mintAndSell", 1_000_000_000n, 30, 5n);
     expect(fresh.plan.build).toHaveBeenCalledWith(955_200n, ARB); // 960_000 - 50 bps
     expect(arb.execute).toHaveBeenCalledWith(
+      "mintAndSell",
       1_000_000_000n,
       SWAP,
       9_950_000n, // 10_000_000 - 50 bps
     );
     expect(executor.run).toHaveBeenCalledWith(
-      expect.objectContaining({label: "buyAndRedeem 1000 USDC via curve"}),
+      expect.objectContaining({label: "mintAndSell 1000 USDC via curve"}),
     );
   });
 
   it("takes the first profitable candidate", async () => {
     const {jobs, monitor} = harness();
     await jobs.execute([opp({amountIn: 1n, profitable: false}), opp({amountIn: 2n})], 30, 0n);
-    expect(monitor.evaluate).toHaveBeenCalledWith(2n, 30, 0n);
+    expect(monitor.evaluate).toHaveBeenCalledWith("buyAndRedeem", 2n, 30, 0n);
   });
 
   it("does nothing when no candidate is profitable", async () => {
@@ -83,7 +85,7 @@ describe("Jobs.execute", () => {
   it("does nothing when the contract is not whitelisted", async () => {
     const {jobs, executor, monitor} = harness({canExecute: false});
     await jobs.execute([opp()], 30, 0n);
-    expect(monitor.canExecute).toHaveBeenCalledWith(ARB);
+    expect(monitor.canExecute).toHaveBeenCalledWith("buyAndRedeem", ARB);
     expect(executor.run).not.toHaveBeenCalled();
   });
 

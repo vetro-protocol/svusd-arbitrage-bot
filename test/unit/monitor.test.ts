@@ -6,6 +6,7 @@ import {PROBE_AMOUNTS, USDC_ADDRESS} from "../../src/constants.js";
 import type {Gateway} from "../../src/gateway.js";
 import {Monitor} from "../../src/monitor.js";
 import type {SwapRouter} from "../../src/router.js";
+import {SELL_ROUTE} from "../../src/routes.js";
 import type {StakingVault} from "../../src/stakingVault.js";
 import type {Opportunity} from "../../src/types.js";
 import {ARB, fakePublicClient, makeConfig} from "./helpers.js";
@@ -28,10 +29,12 @@ function monitorWith(
   const plan = {venue: "curve", amountOut: 960n, build: vi.fn()};
   const router = {bestSwap: vi.fn().mockResolvedValue(opts.hasRoute === false ? null : plan)};
   const vault = {
+    previewDeposit: vi.fn().mockResolvedValue(960_000_000n),
     previewRedeem: vi.fn().mockResolvedValue(1_000n),
     canInstantRedeem: vi.fn().mockResolvedValue(opts.vaultInstant ?? true),
   };
   const gateway = {
+    previewDeposit: vi.fn().mockResolvedValue(1_000_000_000n),
     previewRedeem: vi.fn().mockResolvedValue(opts.amountOut ?? 0n),
     canInstantRedeem: vi.fn().mockResolvedValue(opts.gatewayInstant ?? true),
   };
@@ -42,12 +45,17 @@ function monitorWith(
     gateway as unknown as Gateway,
     opts.client ?? fakePublicClient(),
   );
-  return {monitor, vault, gateway};
+  return {monitor, router, vault, gateway};
 }
 
 async function evaluate(amountOut: bigint, minProfitBps: number, gasCost: bigint) {
   const {monitor} = monitorWith({amountOut});
-  return (await monitor.evaluate(1_000n * USDC, minProfitBps, gasCost)) as Opportunity;
+  return (await monitor.evaluate(
+    "buyAndRedeem",
+    1_000n * USDC,
+    minProfitBps,
+    gasCost,
+  )) as Opportunity;
 }
 
 describe("Monitor.canExecute", () => {
@@ -57,19 +65,45 @@ describe("Monitor.canExecute", () => {
     [false, true, false],
   ])("vault=%s gateway=%s -> %s", async (vaultInstant, gatewayInstant, want) => {
     const {monitor} = monitorWith({vaultInstant, gatewayInstant});
-    expect(await monitor.canExecute(ARB)).toBe(want);
+    expect(await monitor.canExecute("buyAndRedeem", ARB)).toBe(want);
+  });
+});
+
+describe("Monitor.canExecute mintAndSell", () => {
+  it("needs no whitelist", async () => {
+    const {monitor} = monitorWith({vaultInstant: false, gatewayInstant: false});
+    expect(await monitor.canExecute("mintAndSell", ARB)).toBe(true);
+  });
+});
+
+describe("Monitor.evaluate mintAndSell", () => {
+  it("chains the Gateway, vault and swap quotes, and sells 0.1 bps fewer shares", async () => {
+    const {monitor, router, vault, gateway} = monitorWith();
+    const o = await monitor.evaluate("mintAndSell", 900n, 30, 1n);
+
+    expect(gateway.previewDeposit).toHaveBeenCalledWith(USDC_ADDRESS, 900n);
+    expect(vault.previewDeposit).toHaveBeenCalledWith(1_000_000_000n);
+    expect(router.bestSwap).toHaveBeenCalledWith(SELL_ROUTE, 959_990_400n);
+    expect(o).toMatchObject({direction: "mintAndSell", amountOut: 960n, grossProfit: 60n});
+    expect(o?.netProfit).toBe(59n);
+    expect(o?.profitable).toBe(true);
+  });
+
+  it("returns null when no venue quotes the size", async () => {
+    const {monitor} = monitorWith({hasRoute: false});
+    expect(await monitor.evaluate("mintAndSell", 900n, 30, 0n)).toBeNull();
   });
 });
 
 describe("Monitor.evaluate", () => {
   it("returns null when no venue quotes the size", async () => {
     const {monitor} = monitorWith({hasRoute: false});
-    expect(await monitor.evaluate(1_000n * USDC, 30, 0n)).toBeNull();
+    expect(await monitor.evaluate("buyAndRedeem", 1_000n * USDC, 30, 0n)).toBeNull();
   });
 
   it("chains the swap, vault and Gateway quotes", async () => {
     const {monitor, vault, gateway} = monitorWith({amountOut: 1_020n * USDC});
-    await monitor.evaluate(1_000n * USDC, 30, 0n);
+    await monitor.evaluate("buyAndRedeem", 1_000n * USDC, 30, 0n);
     expect(vault.previewRedeem).toHaveBeenCalledWith(960n);
     expect(gateway.previewRedeem).toHaveBeenCalledWith(USDC_ADDRESS, 1_000n);
   });
@@ -90,9 +124,9 @@ describe("Monitor.evaluate", () => {
   it("rounds the floor up, as the contract does", async () => {
     // 3333 * 7 bps = 2.3331, so the floor is 3
     const atFloor = monitorWith({amountOut: 3_336n}).monitor;
-    expect((await atFloor.evaluate(3_333n, 7, 0n))?.profitable).toBe(true);
+    expect((await atFloor.evaluate("buyAndRedeem", 3_333n, 7, 0n))?.profitable).toBe(true);
     const belowFloor = monitorWith({amountOut: 3_335n}).monitor;
-    expect((await belowFloor.evaluate(3_333n, 7, 0n))?.profitable).toBe(false);
+    expect((await belowFloor.evaluate("buyAndRedeem", 3_333n, 7, 0n))?.profitable).toBe(false);
   });
 
   it("is not profitable unless it more than pays for gas", async () => {
@@ -148,16 +182,20 @@ describe("Monitor.currentGasCost", () => {
 });
 
 describe("Monitor.scan", () => {
-  it("drops failed probes and sorts by net profit", async () => {
+  it("probes both directions, drops failed probes and sorts by net profit", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
-    const [small, noRoute, failing, large] = PROBE_AMOUNTS;
+    const [ok, noRoute] = PROBE_AMOUNTS;
     const {monitor} = monitorWith();
-    vi.spyOn(monitor, "evaluate").mockImplementation(async (amountIn) => {
+    vi.spyOn(monitor, "evaluate").mockImplementation(async (direction, amountIn) => {
       if (amountIn === noRoute) return null;
-      if (amountIn === failing) throw new Error("quote failed");
-      return {amountIn, netProfit: amountIn} as Opportunity;
+      if (amountIn !== ok) throw new Error("quote failed");
+      const netProfit = direction === "mintAndSell" ? 5n : 4n;
+      return {direction, amountIn, netProfit} as Opportunity;
     });
     const out = await monitor.scan(30, 0n);
-    expect(out.map((o) => o.amountIn)).toEqual([large, small]);
+    expect(out.map((o) => [o.direction, o.amountIn])).toEqual([
+      ["mintAndSell", ok],
+      ["buyAndRedeem", ok],
+    ]);
   });
 });

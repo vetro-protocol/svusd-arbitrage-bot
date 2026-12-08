@@ -39,7 +39,7 @@ function banner(mode: string, cfg: ReturnType<typeof loadConfig>, floor: string)
 function fmt(o: Opportunity): string {
   const flag = o.profitable ? "✅ PROFITABLE" : "  below-gate ";
   return (
-    `${flag} ${units(o.amountIn)}→${units(o.amountOut)} USDC ` +
+    `${flag} ${o.direction.padEnd(12)} ${units(o.amountIn)}→${units(o.amountOut)} USDC ` +
     `| profit ${units(o.grossProfit)} gross (${o.grossSpreadBps.toFixed(1)} bps) ` +
     `→ ${units(o.netProfit)} after gas`
   );

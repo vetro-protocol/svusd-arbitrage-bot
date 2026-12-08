@@ -13,13 +13,20 @@ import {IPeggedToken} from "./interfaces/IPeggedToken.sol";
 import {IStakingVault} from "./interfaces/IStakingVault.sol";
 
 /// @title Arbitrage
-/// @notice Buys sVUSD below its value and redeems it to USDC, in one transaction:
-///         flash loan (USDC) -> swap -> StakingVault.redeem -> Gateway.redeem -> repay -> profit to the beneficiary.
-/// @dev The vault and the Gateway must both whitelist this contract for instant redemptions. It holds no funds between
-///      transactions.
+/// @notice Arbitrages sVUSD between its value and its DEX price, in one transaction:
+///         - below value: flash loan (USDC) -> swap -> StakingVault.redeem -> Gateway.redeem -> repay
+///         - above value: flash loan (USDC) -> Gateway.deposit -> StakingVault.deposit -> swap -> repay
+///         The profit goes to the beneficiary.
+/// @dev To buy and redeem, the vault and the Gateway must both whitelist this contract for instant redemptions.
+///      Between transactions it holds at most the shares that a sale left over.
 contract Arbitrage is IMorphoFlashLoanCallback, Ownable2Step, ReentrancyGuardTransient {
     using SafeERC20 for IERC20;
     using EnumerableSet for EnumerableSet.AddressSet;
+
+    enum Direction {
+        BuyAndRedeem,
+        MintAndSell
+    }
 
     struct SwapParams {
         address target; // contract to call
@@ -42,7 +49,7 @@ contract Arbitrage is IMorphoFlashLoanCallback, Ownable2Step, ReentrancyGuardTra
 
     EnumerableSet.AddressSet private _keepers;
 
-    event ArbitrageExecuted(uint256 amount, uint256 profit);
+    event ArbitrageExecuted(Direction indexed direction, uint256 amount, uint256 profit);
     event BeneficiaryUpdated(address indexed oldBeneficiary, address indexed newBeneficiary);
     event KeeperAdded(address indexed keeper);
     event KeeperRemoved(address indexed keeper);
@@ -85,12 +92,33 @@ contract Arbitrage is IMorphoFlashLoanCallback, Ownable2Step, ReentrancyGuardTra
         nonReentrant
         returns (uint256 _profit)
     {
+        return _execute(Direction.BuyAndRedeem, amount_, buy_, minProfit_);
+    }
+
+    /// @notice Mint sVUSD and sell it. Profitable when it trades above its value.
+    /// @dev Unsold shares stay here until the owner sweeps them.
+    /// @param amount_ Flash loan amount.
+    /// @param sell_ Swap from sVUSD to USDC.
+    /// @param minProfit_ Minimum profit, in USDC. `minProfitBps` also applies.
+    function mintAndSell(uint256 amount_, SwapParams calldata sell_, uint256 minProfit_)
+        external
+        onlyKeeper
+        nonReentrant
+        returns (uint256 _profit)
+    {
+        return _execute(Direction.MintAndSell, amount_, sell_, minProfit_);
+    }
+
+    function _execute(Direction direction_, uint256 amount_, SwapParams calldata swap_, uint256 minProfit_)
+        private
+        returns (uint256 _profit)
+    {
         if (amount_ == 0) revert AmountIsZero();
-        _checkSwapTarget(buy_.target);
-        _checkSwapTarget(buy_.approveTarget);
+        _checkSwapTarget(swap_.target);
+        _checkSwapTarget(swap_.approveTarget);
 
         uint256 _balanceBefore = USDC.balanceOf(address(this));
-        MORPHO.flashLoan(address(USDC), amount_, abi.encode(buy_));
+        MORPHO.flashLoan(address(USDC), amount_, abi.encode(direction_, swap_));
         uint256 _balanceAfter = USDC.balanceOf(address(this));
 
         uint256 _minProfit = Math.max(minProfit_, Math.mulDiv(amount_, minProfitBps, MAX_BPS, Math.Rounding.Ceil));
@@ -101,22 +129,40 @@ contract Arbitrage is IMorphoFlashLoanCallback, Ownable2Step, ReentrancyGuardTra
         _profit = _balanceAfter - _balanceBefore;
         USDC.safeTransfer(beneficiary, _profit);
 
-        emit ArbitrageExecuted(amount_, _profit);
+        emit ArbitrageExecuted(direction_, amount_, _profit);
     }
 
     /// @inheritdoc IMorphoFlashLoanCallback
-    /// @dev Morpho calls back only the account that asked for the loan, and only `buyAndRedeem` asks for one.
+    /// @dev Morpho calls back only the account that asked for the loan, and only `_execute` asks for one.
     function onMorphoFlashLoan(uint256 assets_, bytes calldata data_) external {
         if (msg.sender != address(MORPHO)) revert CallerIsNotMorpho();
-        SwapParams memory _buy = abi.decode(data_, (SwapParams));
+        (Direction _direction, SwapParams memory _params) = abi.decode(data_, (Direction, SwapParams));
 
-        uint256 _shares = _swap(USDC, assets_, SVUSD, _buy);
-        _redeem(_shares);
+        if (_direction == Direction.BuyAndRedeem) {
+            uint256 _shares = _swap(USDC, assets_, SVUSD, _params);
+            _redeem(_shares);
+        } else {
+            uint256 _shares = _mint(assets_);
+            _swap(SVUSD, _shares, USDC, _params);
+        }
 
         USDC.forceApprove(address(MORPHO), assets_);
     }
 
-    /// @dev sVUSD -> VUSD -> USDC. No minimum output: the profit check in `buyAndRedeem` covers it.
+    // `_mint` and `_redeem` need no minimum output: the profit check in `_execute` covers it
+
+    /// @dev USDC -> VUSD -> sVUSD
+    function _mint(uint256 amount_) private returns (uint256 _shares) {
+        IGateway _gw = _gateway();
+
+        USDC.forceApprove(address(_gw), amount_);
+        uint256 _vusdAmount = _gw.deposit(address(USDC), amount_, 0, address(this));
+
+        IERC20(VUSD).forceApprove(address(SVUSD), _vusdAmount);
+        _shares = SVUSD.deposit(_vusdAmount, address(this));
+    }
+
+    /// @dev sVUSD -> VUSD -> USDC
     function _redeem(uint256 shares_) private {
         uint256 _vusdAmount = SVUSD.redeem(shares_, address(this), address(this));
         _gateway().redeem(address(USDC), _vusdAmount, 0, address(this));

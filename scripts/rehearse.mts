@@ -1,8 +1,8 @@
 // End-to-end rehearsal of the live bot against an anvil mainnet fork.
 //
 // Runs the real src/ modules the way production does: deploy and whitelist the contract, push sVUSD
-// below its value on the real Curve pool, then let the bot find and execute one atomic trade. It also
-// checks the executor's safety gates.
+// above, and then below, its value on the real Curve pool, and let the bot find and execute one trade
+// in each direction. It also checks the executor's safety gates.
 //
 // Run via scripts/rehearse.sh, which boots anvil and sets ANVIL_RPC.
 
@@ -27,6 +27,7 @@ import {mainnet} from "viem/chains";
 import {Arbitrage} from "../src/arbitrage.js";
 import type {Config} from "../src/config.js";
 import {
+  CRVUSD_ADDRESS,
   GATEWAY_ADDRESS,
   SVUSD_ADDRESS,
   USDC_ADDRESS,
@@ -40,6 +41,7 @@ import {Monitor} from "../src/monitor.js";
 import {SwapRouter} from "../src/router.js";
 import {BUY_ROUTE} from "../src/routes.js";
 import {StakingVault} from "../src/stakingVault.js";
+import type {Direction} from "../src/types.js";
 
 const RPC = process.env.ANVIL_RPC ?? "http://127.0.0.1:8546";
 
@@ -50,10 +52,12 @@ const BENEFICIARY: Address = "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC";
 
 const GOVERNOR: Address = "0x6649Ddb5c7e52348b73c8bBdD2A1cbA630b7AaEA";
 const MIN_PROFIT_BPS = 30n;
-/** sVUSD sold into the pool to create the discount. */
-const DUMP = parseEther("5000");
+/** Size of the pool trade that moves the sVUSD price. */
+const PRICE_PUSH = parseEther("5000");
 /** ERC-7201 slot of OpenZeppelin's ERC20Upgradeable `_balances` (sVUSD). */
 const SVUSD_BALANCES_SLOT = 0x52c63247e1f47db19d5ce0460030c497f067ca4cebf71ba98eeadabe20bace00n;
+/** Slot of the Vyper `balanceOf` map of crvUSD. */
+const CRVUSD_BALANCES_SLOT = 1n;
 
 const owner = privateKeyToAccount(OWNER_KEY);
 const keeper = privateKeyToAccount(KEEPER_KEY);
@@ -150,26 +154,26 @@ async function whitelist(account: Address): Promise<void> {
   );
 }
 
-/** Sell sVUSD that the owner got from nowhere into the pool, so that sVUSD trades below its value. */
-async function createDiscount(): Promise<void> {
-  const {pool, i, j} = BUY_ROUTE.hops[1];
-  const balanceKey = keccak256(
-    encodeAbiParameters(
-      [{type: "address"}, {type: "uint256"}],
-      [owner.address, SVUSD_BALANCES_SLOT],
-    ),
-  );
+/** Solidity mapping key; Vyper hashes the slot first. */
+const solidityKey = (slot: bigint) =>
+  keccak256(encodeAbiParameters([{type: "address"}, {type: "uint256"}], [owner.address, slot]));
+const vyperKey = (slot: bigint) =>
+  keccak256(encodeAbiParameters([{type: "uint256"}, {type: "address"}], [slot, owner.address]));
+
+/** Give the owner `amount` of a token from nowhere and swap it in the sVUSD pool, to move the price. */
+async function swapInPool(token: Address, balanceKey: Hash, i: number, j: number, amount: bigint) {
+  const {pool} = BUY_ROUTE.hops[1];
   await testClient.setStorageAt({
-    address: SVUSD_ADDRESS,
+    address: token,
     index: balanceKey,
-    value: toHex(DUMP, {size: 32}),
+    value: toHex(amount, {size: 32}),
   });
   await mined(
     await ownerWallet.writeContract({
-      address: SVUSD_ADDRESS,
+      address: token,
       abi: ABI,
       functionName: "approve",
-      args: [pool, DUMP],
+      args: [pool, amount],
     }),
   );
   await mined(
@@ -177,7 +181,7 @@ async function createDiscount(): Promise<void> {
       address: pool,
       abi: ABI,
       functionName: "exchange",
-      args: [BigInt(j), BigInt(i), DUMP, 0n],
+      args: [BigInt(i), BigInt(j), amount, 0n],
     }),
   );
 }
@@ -211,12 +215,13 @@ async function main() {
   const gateway = new Gateway(GATEWAY_ADDRESS, publicClient);
   const monitor = new Monitor(cfg, router, vault, gateway, publicClient);
   const jobs = new Jobs(cfg, arb, new Executor(cfg, publicClient, keeper), monitor);
+  const {i: crvUsdIndex, j: svusdIndex} = BUY_ROUTE.hops[1];
 
   /** Find the best trade and let the bot execute it. Returns the profit. */
-  const trade = async (): Promise<bigint> => {
+  const trade = async (direction: Direction): Promise<bigint> => {
     const before = await usdcOf(BENEFICIARY);
     const opps = await monitor.scan(Number(MIN_PROFIT_BPS), 0n);
-    check("discount found", opps[0]?.profitable, `${opps[0]?.grossSpreadBps} bps`);
+    check(`${direction} found`, opps[0]?.profitable && opps[0].direction === direction, `${opps[0]?.grossSpreadBps} bps`);
     await jobs.execute(opps, Number(MIN_PROFIT_BPS), 0n);
     return (await usdcOf(BENEFICIARY)) - before;
   };
@@ -228,11 +233,21 @@ async function main() {
     console.log(`  gas used: ${gasUsed}`);
   };
 
-  section("atomic trade");
-  await createDiscount();
-  check("no trade before whitelisting", (await trade()) === 0n);
+  section("mint and sell (no whitelist)");
+  await swapInPool(CRVUSD_ADDRESS, vyperKey(CRVUSD_BALANCES_SLOT), crvUsdIndex, svusdIndex, PRICE_PUSH);
+  await checkProfit(await trade("mintAndSell"));
+
+  section("buy and redeem");
+  await swapInPool(
+    SVUSD_ADDRESS,
+    solidityKey(SVUSD_BALANCES_SLOT),
+    svusdIndex,
+    crvUsdIndex,
+    PRICE_PUSH * 2n,
+  );
+  check("no trade before whitelisting", (await trade("buyAndRedeem")) === 0n);
   await whitelist(arbAddress);
-  await checkProfit(await trade());
+  await checkProfit(await trade("buyAndRedeem"));
 
   section(failures === 0 ? "REHEARSAL PASSED" : `REHEARSAL FAILED (${failures})`);
   process.exit(failures === 0 ? 0 : 1);

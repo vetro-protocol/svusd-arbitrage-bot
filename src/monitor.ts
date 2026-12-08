@@ -4,10 +4,10 @@ import {ETH_USD_FEED, PROBE_AMOUNTS, USDC_ADDRESS, USDC_DECIMALS} from "./consta
 import {perGasWei} from "./gas.js";
 import type {Gateway} from "./gateway.js";
 import {errorText} from "./redact.js";
-import type {SwapRouter} from "./router.js";
-import {BUY_ROUTE} from "./routes.js";
+import type {SwapPlan, SwapRouter} from "./router.js";
+import {BUY_ROUTE, SELL_ROUTE} from "./routes.js";
 import type {StakingVault} from "./stakingVault.js";
-import type {Opportunity} from "./types.js";
+import {DIRECTIONS, type Direction, type Opportunity} from "./types.js";
 
 const PRICE_FEED_ABI = parseAbi([
   "function latestRoundData() view returns (uint80 roundId, int256 answer, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound)",
@@ -21,7 +21,18 @@ function ceilDiv(a: bigint, b: bigint): bigint {
   return (a + b - 1n) / b;
 }
 
-/** The economic core: simulates each trade size through real on-chain quotes. */
+interface Quote {
+  plan: SwapPlan;
+  amountOut: bigint;
+}
+
+/**
+ * Vault yield makes a deposit mint fewer shares than quoted a moment before, and the swap calldata
+ * has a fixed amount. So sell 0.1 bps less than quoted, or the swap would ask for shares we lack.
+ */
+const UNSOLD_SHARE_DIVISOR = 100_000n;
+
+/** The economic core: simulates each trade size, in both directions, through real on-chain quotes. */
 export class Monitor {
   constructor(
     private config: Config,
@@ -31,8 +42,9 @@ export class Monitor {
     private publicClient: PublicClient,
   ) {}
 
-  /** True if both redemptions are instant for `account`, so that the trade can be atomic. */
-  async canExecute(account: Address): Promise<boolean> {
+  /** Minting is open to all, but redemptions are only instant for a whitelisted account. */
+  async canExecute(direction: Direction, account: Address): Promise<boolean> {
+    if (direction === "mintAndSell") return true;
     const [vaultOk, gatewayOk] = await Promise.all([
       this.vault.canInstantRedeem(account),
       this.gateway.canInstantRedeem(account),
@@ -72,14 +84,16 @@ export class Monitor {
 
   /** Simulate one size. Returns null when there is no quote. */
   async evaluate(
+    direction: Direction,
     amountIn: bigint,
     minProfitBps: number,
     gasCost: bigint,
   ): Promise<Opportunity | null> {
-    const plan = await this.router.bestSwap(BUY_ROUTE, amountIn);
-    if (!plan) return null;
-    const vusd = await this.vault.previewRedeem(plan.amountOut);
-    const amountOut = await this.gateway.previewRedeem(USDC_ADDRESS, vusd);
+    const quote = await (direction === "buyAndRedeem"
+      ? this.quoteBuyAndRedeem(amountIn)
+      : this.quoteMintAndSell(amountIn));
+    if (!quote) return null;
+    const {plan, amountOut} = quote;
 
     const grossProfit = amountOut - amountIn;
     const netProfit = grossProfit - gasCost;
@@ -87,6 +101,7 @@ export class Monitor {
     const contractFloor = ceilDiv(amountIn * BigInt(minProfitBps), 10_000n);
 
     return {
+      direction,
       amountIn,
       amountOut,
       grossProfit,
@@ -97,13 +112,32 @@ export class Monitor {
     };
   }
 
-  /** Evaluate every probe size. Highest net profit first. */
+  private async quoteBuyAndRedeem(amountIn: bigint): Promise<Quote | null> {
+    const plan = await this.router.bestSwap(BUY_ROUTE, amountIn);
+    if (!plan) return null;
+    const pegged = await this.vault.previewRedeem(plan.amountOut);
+    const amountOut = await this.gateway.previewRedeem(USDC_ADDRESS, pegged);
+    return {plan, amountOut};
+  }
+
+  private async quoteMintAndSell(amountIn: bigint): Promise<Quote | null> {
+    const pegged = await this.gateway.previewDeposit(USDC_ADDRESS, amountIn);
+    const shares = await this.vault.previewDeposit(pegged);
+    const sold = shares - ceilDiv(shares, UNSOLD_SHARE_DIVISOR);
+    const plan = await this.router.bestSwap(SELL_ROUTE, sold);
+    return plan && {plan, amountOut: plan.amountOut};
+  }
+
+  /** Evaluate every probe size in both directions. Highest net profit first. */
   async scan(minProfitBps: number, gasCost: bigint): Promise<Opportunity[]> {
+    const probes = DIRECTIONS.flatMap((direction) =>
+      PROBE_AMOUNTS.map((amountIn) => ({direction, amountIn})),
+    );
     const results = await Promise.all(
-      PROBE_AMOUNTS.map((amountIn) =>
-        this.evaluate(amountIn, minProfitBps, gasCost).catch((e) => {
+      probes.map(({direction, amountIn}) =>
+        this.evaluate(direction, amountIn, minProfitBps, gasCost).catch((e) => {
           const size = formatUnits(amountIn, USDC_DECIMALS);
-          console.warn(`  probe ${size}: quote failed: ${errorText(e)}`);
+          console.warn(`  probe ${direction} ${size}: quote failed: ${errorText(e)}`);
           return null;
         }),
       ),
