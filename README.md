@@ -1,34 +1,46 @@
-# sVUSD Arbitrage Bot
+# Vetro Arbitrage Bot
 
-A keeper bot that buys **sVUSD** below fair value on Curve, redeems it through the
-sVUSD `StakingVault` 7-day cooldown, and captures the spread. The two legs are 7
-days apart, so the trade is **non-atomic** and **capital-holding**: a custody
-contract holds the VUSD reserves and its open positions on-chain, and the bot just
-triggers the two actions. It is **VUSD-native** (VUSD in, VUSD out).
+A keeper bot that arbitrages a Vetro staked token (**sVUSD**) between its value and its Curve price,
+in one transaction. A flash loan of the underlying (**USDC**) pays for the trade, so the bot needs no
+reserves. If the trade does not make a profit, the transaction reverts.
 
 ## How it works
 
-sVUSD is an ERC4626 `StakingVault` over VUSD with a request/claim cooldown:
+Each trade borrows USDC from Morpho (no fee), repays it, and sends the profit to the beneficiary. Each
+tick, the bot quotes both directions:
 
-| Step | Call | Notes |
+| sVUSD price | Function | Steps |
 | --- | --- | --- |
-| 1. Buy | Curve `VUSD → crvUSD → sVUSD` | sVUSD trades below its `previewRedeem` fair value. |
-| 2. Request | `requestRedeem(shares, owner)` | Locks the VUSD payout at the current rate for the cooldown. |
-| 3. Wait | (no call) | 7-day cooldown (admin-settable). |
-| 4. Settle | `claimWithdraw(requestId, receiver)` | Pays out the locked VUSD; principal recycles as reserves, profit goes to the beneficiary. |
+| Below value | `buyAndRedeem` | Buy sVUSD on Curve → `StakingVault.redeem` → `Gateway.redeem` |
+| Above value | `mintAndSell` | `Gateway.deposit` → `StakingVault.deposit` → sell sVUSD on Curve |
 
-Because the redeem rate is snapshotted at request time, the profit is fixed the
-moment you buy, and the contract enforces it at entry. The only sVUSD pool is thin
-(~$43k), so price impact caps trade size to roughly 5k-10k VUSD per trade.
+- `buyAndRedeem` needs instant redemptions, so the vault and the Gateway must both whitelist the contract.
+  `mintAndSell` needs no whitelist.
+- `mintAndSell` leaves a very small quantity of sVUSD (0.1 bps of the trade) in the contract. The owner
+  can `sweep` it. Vault yield changes the number of shares that a deposit mints, so the bot cannot know
+  the exact number before it sends the transaction.
+- The sVUSD pool is thin, so price impact limits the trade size.
 
-## Custody
+## Contract
 
-The `SVusdArbitrage` contract holds the VUSD reserves and open positions. The
-keeper key only triggers guarded actions and can never move funds out; withdrawals
-are owner-only. Swaps are passed in as pre-built calldata to any external venue
-(never the vault, reserve token, or the contract itself): the approval is scoped to
-the swap input and reset to 0, the buy must deliver sVUSD past a floor, and the
-payout must clear the profit floor, so a compromised keeper cannot net funds out.
+[`Arbitrage`](contracts/Arbitrage.sol) is generic: it works with any Vetro staking vault (for example
+svetBTC). Deploy one instance for each vault. It is immutable.
+
+- **Keeper:** can only trade. Each trade must make at least `minProfitBps`.
+- **Owner:** controls keepers, beneficiary, `minProfitBps` and `sweep`.
+- **Swaps** are calldata that the keeper supplies. They cannot target the vault, the pegged token, the
+  underlying, the Gateway, Morpho or the contract itself.
+
+**Risk to know:** the contract can skip the vault cooldown. A stolen keeper key can use a hostile swap
+target to sell its own sVUSD to the contract, and so skip the cooldown too. It must pay at least
+`minProfitBps` each time, so keep `minProfitBps > 0`. To stop it, remove the keeper or the whitelist
+entries.
+
+## Add a product
+
+1. Deploy an `Arbitrage` instance for the vault and whitelist it (see [DEPLOY.md](DEPLOY.md)).
+2. Add a `Product` to [`src/products.ts`](src/products.ts): addresses, decimals, route, price feed and sizes.
+3. Select the product in [`src/index.ts`](src/index.ts).
 
 ## Quick start (dry-run monitor)
 
@@ -41,18 +53,19 @@ npm run dev
 
 The monitor quotes the real pools each tick and flags profitable opportunities; it
 never submits a transaction. `npm run typecheck` and `npm run build` must pass, and
-`forge test` runs the contract's fork suite against mainnet.
+`forge test` runs the contract's fork suite against mainnet. `npm run rehearse` runs the full
+bot against an anvil fork.
 
 ## Deploy (Render)
 
 [`render.yaml`](render.yaml) is a one-service blueprint: a single `web` instance
 that runs the poll loop and serves `GET /status` for the health check.
 
-- **One instance, always.** The bot signs from a single EOA, so `numInstances` is
+- **One instance for each keeper EOA.** The bot signs from a single EOA, so `numInstances` is
   pinned to `1` and must stay there; a second instance would double-broadcast on
   the same nonce.
 - **Health check.** `/status` returns `200` with a JSON snapshot (mode, tick count,
-  open positions, last error) while the loop is live, and `503` if a tick hangs, so
+  last error) while the loop is live, and `503` if a tick hangs, so
   Render restarts a stalled keeper. The body carries no key or RPC URL, so it is
   safe on the public URL.
 - **Secrets** (`ETHEREUM_RPC_URL`, `PRIVATE_KEY`) are `sync:false`: set them in the Render

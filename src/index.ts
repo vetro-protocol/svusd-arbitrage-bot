@@ -1,5 +1,5 @@
 import "dotenv/config";
-import {type Address, createPublicClient, createWalletClient, formatEther, http} from "viem";
+import {type Address, createPublicClient, createWalletClient, formatUnits, http} from "viem";
 import {privateKeyToAccount} from "viem/accounts";
 import {mainnet} from "viem/chains";
 import {type AggregatorAdapter, LiFiAdapter, OneInchAdapter} from "./aggregators.js";
@@ -7,37 +7,45 @@ import {Arbitrage} from "./arbitrage.js";
 import {loadConfig} from "./config.js";
 import {CurveQuoter} from "./curve.js";
 import {Executor} from "./executor.js";
+import {Gateway} from "./gateway.js";
 import {Jobs} from "./jobs.js";
 import {Monitor} from "./monitor.js";
+import {SVUSD_PRODUCT} from "./products.js";
 import {errorText, registerSecrets} from "./redact.js";
-import {EntryRouter} from "./router.js";
+import {SwapRouter} from "./router.js";
 import {Health, startHealthServer} from "./server.js";
 import {StakingVault} from "./stakingVault.js";
 import type {Opportunity} from "./types.js";
 
+const product = SVUSD_PRODUCT;
+const ONE_SHARE = 10n ** 18n;
+
 const ts = () => new Date().toISOString().slice(11, 19);
+
+/** Human-readable underlying amount. */
+const units = (raw: bigint) => formatUnits(raw, product.underlying.decimals);
 
 function banner(mode: string, cfg: ReturnType<typeof loadConfig>, floor: string) {
   console.log("──────────────────────────────────────────────────────────────");
-  console.log("  sVUSD Arbitrage Bot (VUSD-native)");
+  console.log("  Vetro Arbitrage Bot");
+  console.log(`  Product:     ${product.name} ↔ ${product.underlying.symbol}`);
   console.log(`  Mode:        ${mode}`);
   console.log(`  Floor:       ${floor}`);
-  console.log(`  Buffer:      ${cfg.bufferBps} bps | slippage ${cfg.entrySlippageBps} bps`);
+  console.log(`  Slippage:    ${cfg.slippageBps} bps`);
   const venues = ["curve", ...buildAggregators(cfg).map((a) => a.name)];
   console.log(`  Venues:      ${venues.join(", ")}`);
-  console.log(`  Probe sizes: ${cfg.probeAmounts.map((a) => formatEther(a)).join(", ")} VUSD`);
+  console.log(
+    `  Probe sizes: ${product.probeAmounts.map(units).join(", ")} ${product.underlying.symbol}`,
+  );
   console.log("──────────────────────────────────────────────────────────────");
 }
 
 function fmt(o: Opportunity): string {
   const flag = o.profitable ? "✅ PROFITABLE" : "  below-gate ";
-  const vusd = (raw: bigint) => Number(formatEther(raw)).toFixed(2);
   return (
-    `${flag} ${formatEther(o.vusdAmount)}→${vusd(o.vusdLocked)} VUSD ` +
-    `buyPrice ${o.dexBuyPrice.toFixed(4)} | ` +
-    `profit ${vusd(o.grossProfitVusd)} gross (${o.grossSpreadBps.toFixed(1)} profit bps) ` +
-    `→ ${vusd(o.netProfitVusd)} after gas ` +
-    `→ ${vusd(o.netProfitAfterBufferVusd)} after buffer`
+    `${flag} ${o.direction.padEnd(12)} ${units(o.amountIn)}→${units(o.amountOut)} ${product.underlying.symbol} ` +
+    `| profit ${units(o.grossProfit)} gross (${o.grossSpreadBps.toFixed(1)} bps) ` +
+    `→ ${units(o.netProfit)} after gas`
   );
 }
 
@@ -63,10 +71,11 @@ async function main() {
     transport: http(cfg.rpcUrl),
     batch: {multicall: true},
   });
-  const vault = new StakingVault(publicClient);
+  const vault = new StakingVault(product.stakingVault, publicClient);
+  const gateway = new Gateway(product.gateway, publicClient);
   const aggregators = buildAggregators(cfg);
-  const router = new EntryRouter(new CurveQuoter(publicClient), aggregators, cfg.entrySlippageBps);
-  const monitor = new Monitor(cfg, router, vault, publicClient);
+  const router = new SwapRouter(new CurveQuoter(publicClient), aggregators, cfg.slippageBps);
+  const monitor = new Monitor(cfg, product, router, vault, gateway, publicClient);
 
   // A contract (read-only) whenever one is configured, so the bot reads the live on-chain
   // floor as the source of truth even in dry-run. Jobs need a signer on top of that.
@@ -80,27 +89,24 @@ async function main() {
     arb = new Arbitrage(cfg.arbitrageAddress as Address, publicClient, walletClient, account);
     if (account) {
       const executor = new Executor(cfg, publicClient, account);
-      jobs = new Jobs(cfg, publicClient, vault, arb, executor, monitor);
+      jobs = new Jobs(cfg, product, arb, executor, monitor);
       const isKeeper = await arb.isKeeper(account.address);
       console.log(`  executor: ${account.address} keeper=${isKeeper} arb=${cfg.arbitrageAddress}`);
       if (!isKeeper)
-        console.warn(
-          "  ⚠ signer is NOT an enrolled keeper; opens/settles will revert in simulation",
-        );
+        console.warn("  ⚠ signer is NOT an enrolled keeper; trades will revert in simulation");
     }
   }
 
   const mode = jobs
     ? `${cfg.txMode.toUpperCase()}${cfg.paused ? " (PAUSED)" : ""}`
     : "DRY-RUN (monitor-only)";
-  // The gate reads the live on-chain floor each tick, so show that rather than the env
-  // fallback it ignores whenever a contract is wired.
-  let floor = `${cfg.minProfitBps} bps (env fallback)`;
+  // The gate ignores the env floor whenever a contract is wired.
+  let floor = `${cfg.minProfitBps} bps (env; no contract set)`;
   if (arb) {
     try {
       floor = `${Number(await arb.minProfitBps())} bps (on-chain)`;
     } catch {
-      floor = `${cfg.minProfitBps} bps (env fallback; on-chain read failed)`;
+      floor = "unknown (on-chain read failed; no scan until it works)";
     }
   }
   banner(mode, cfg, floor);
@@ -108,71 +114,40 @@ async function main() {
   const health = new Health(mode, cfg.txMode, cfg.paused, cfg.healthStaleMs);
   startHealthServer(health, cfg.port);
 
-  // Returns the current open-position count (or null when running monitor-only).
-  const tick = async (): Promise<number | null> => {
+  const tick = async (): Promise<void> => {
     try {
-      const state = await monitor.readVault();
-      const atomic = state.instantWithdrawAvailable
-        ? " | ⚡ INSTANT redeem available (atomic!)"
-        : "";
+      const fairValue = await vault.previewRedeem(ONE_SHARE);
       console.log(
-        `[${ts()}] fair=${state.fairValueVusdPerShare.toFixed(4)} VUSD/sVUSD ` +
-          `| cooldown=${(state.cooldownSeconds / 86400).toFixed(1)}d${atomic}`,
+        `[${ts()}] ${product.name} fair value=${Number(formatUnits(fairValue, 18)).toFixed(4)}`,
       );
+
+      const gasCost = await monitor.currentGasCost();
+      if (gasCost === null) {
+        console.log("  gas: unpriceable this tick, not trading");
+        return;
+      }
+      console.log(`  gas: ~${units(gasCost)} ${product.underlying.symbol}/trade (live)`);
 
       const minProfitBps = arb ? Number(await arb.minProfitBps()) : cfg.minProfitBps;
-      const gasCostVusd = await monitor.currentGasCostVusd();
-      console.log(
-        gasCostVusd === null
-          ? `  gas: unpriceable this tick, opens paused (settles still run)`
-          : `  gas: ~${Number(formatEther(gasCostVusd)).toFixed(2)} VUSD/round-trip (live)`,
-      );
-      const opps = await monitor.scan(minProfitBps, gasCostVusd);
-      if (!opps.length) console.log(`  no quotable opportunities this tick`);
+      const opps = await monitor.scan(minProfitBps, gasCost);
+      if (!opps.length) console.log("  no quotable opportunities this tick");
       for (const o of opps) console.log(`  ${fmt(o)}`);
 
-      const best = opps[0];
-      if (best?.profitable) {
-        console.log(
-          `  → best actionable: size=${formatEther(best.vusdAmount)}VUSD ` +
-            `net(after buffer)=${Number(formatEther(best.netProfitAfterBufferVusd)).toFixed(2)}VUSD`,
-        );
-      }
-
-      // Jobs run every tick: open acts only on an affordable profitable opp; settle
-      // sweeps matured requests regardless of whether any opportunity quoted.
-      if (jobs) {
-        // The contract can only open through the cooldown path; if the vault ever disables it,
-        // opens would revert, so skip them and let settle keep clearing matured requests.
-        // Settle realizes funds, so an open-side throw (e.g. an aggregator build erroring) must
-        // never skip it: contain the open here so settle always runs.
-        if (state.cooldownEnabled) {
-          try {
-            await jobs.open(opps, minProfitBps, gasCostVusd);
-          } catch (e) {
-            console.warn(`  open failed: ${errorText(e)}`);
-          }
-        } else {
-          console.log(`  vault cooldown disabled; skipping opens`);
-        }
-        return await jobs.settle();
-      }
-      return null;
+      await jobs?.execute(opps, minProfitBps, gasCost);
     } catch (e) {
       const msg = errorText(e);
       console.error(`[${ts()}] tick error:`, msg);
       health.recordError(msg);
-      return null;
     }
   };
 
   // Serialize ticks: schedule the next only after the current resolves, so a slow tick (a live tx
-  // blocks until mined) can never overlap and broadcast a duplicate open/settle. tickStart/tickEnd
+  // blocks until mined) can never overlap and broadcast a duplicate trade. tickStart/tickEnd
   // stamp liveness for /status.
   const loop = async () => {
     health.tickStart();
-    const openPositions = await tick();
-    health.tickEnd(openPositions);
+    await tick();
+    health.tickEnd();
     setTimeout(loop, cfg.pollIntervalMs);
   };
   await loop();

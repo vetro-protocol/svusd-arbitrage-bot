@@ -1,5 +1,5 @@
 // Executor.run: the choke point every state-changing call passes through. Order is PAUSED ->
-// spend cap -> gas cap -> simulate -> (live) broadcast, and a mined revert is still a revert.
+// gas cap -> simulate -> (live) broadcast, and a mined revert is still a revert.
 
 import type {Account} from "viem";
 import {beforeEach, describe, expect, it, vi} from "vitest";
@@ -7,15 +7,13 @@ import type {Config} from "../../src/config.js";
 import {Executor, type TxPlan} from "../../src/executor.js";
 import {fakePublicClient, KEEPER, makeConfig} from "./helpers.js";
 
-const ONE = 10n ** 18n;
 const GWEI = 10n ** 9n;
 
 function txPlan(over: Partial<TxPlan> = {}): TxPlan {
   return {
-    label: "open",
+    label: "arb",
     simulate: vi.fn().mockResolvedValue(undefined),
     send: vi.fn().mockResolvedValue("0xhash"),
-    spendVusd: 1_000n * ONE,
     ...over,
   };
 }
@@ -44,33 +42,19 @@ describe("Executor.run gates", () => {
     expect(client.estimateFeesPerGas).not.toHaveBeenCalled();
   });
 
-  it("skips when spend exceeds the per-tx ceiling, without simulating or sending", async () => {
-    const {exec} = execWith({maxTxSpendVusd: 500n * ONE});
-    const plan = txPlan({spendVusd: 1_000n * ONE});
-    expect((await exec.run(plan)).status).toBe("skipped-spend-cap");
-    expect(plan.simulate).not.toHaveBeenCalled();
-    expect(plan.send).not.toHaveBeenCalled();
-  });
-
-  it("ignores the spend cap for a call with no spendVusd (settle)", async () => {
-    const {exec} = execWith({maxTxSpendVusd: 1n}); // tiny cap, but settle spends nothing
-    const out = await exec.run(txPlan({spendVusd: undefined}));
-    expect(out.status).toBe("simulated");
-  });
-
   it("skips when the gas price is over the cap, without simulating or sending", async () => {
     const {exec} = execWith({maxGasPriceGwei: 40}, undefined, {
       estimateFeesPerGas: vi.fn().mockResolvedValue({maxFeePerGas: 50n * GWEI}),
     });
-    const plan = txPlan({spendVusd: undefined});
+    const plan = txPlan();
     expect((await exec.run(plan)).status).toBe("skipped-gas-cap");
     expect(plan.simulate).not.toHaveBeenCalled();
     expect(plan.send).not.toHaveBeenCalled();
   });
 
-  it("passes the gates at exact boundary equality (spend == cap, gwei == cap)", async () => {
-    const {exec} = execWith({maxTxSpendVusd: 1_000n * ONE, maxGasPriceGwei: 1}); // gas quote is exactly 1 gwei
-    const out = await exec.run(txPlan({spendVusd: 1_000n * ONE}));
+  it("passes the gas cap at exact equality", async () => {
+    const {exec} = execWith({maxGasPriceGwei: 1}); // gas quote is exactly 1 gwei
+    const out = await exec.run(txPlan());
     expect(out.status).toBe("simulated"); // strict >, so equal is allowed through
   });
 
@@ -79,7 +63,7 @@ describe("Executor.run gates", () => {
       estimateFeesPerGas: vi.fn().mockResolvedValue({maxFeePerGas: undefined}),
       getGasPrice: vi.fn().mockResolvedValue(50n * GWEI), // legacy price is over the cap
     });
-    const out = await exec.run(txPlan({spendVusd: undefined}));
+    const out = await exec.run(txPlan());
     expect(client.getGasPrice).toHaveBeenCalled();
     expect(out.status).toBe("skipped-gas-cap");
   });
@@ -87,7 +71,6 @@ describe("Executor.run gates", () => {
   it("never broadcasts a call that reverts in simulation", async () => {
     const {exec} = execWith({txMode: "live"}, {address: KEEPER} as Account);
     const plan = txPlan({
-      spendVusd: undefined,
       simulate: vi.fn().mockRejectedValue(new Error("revert: InsufficientProfit\ntrace...")),
     });
     const out = await exec.run(plan);
@@ -98,21 +81,21 @@ describe("Executor.run gates", () => {
 
   it("simulates only (no broadcast) in dry-run", async () => {
     const {exec} = execWith({txMode: "dry-run"});
-    const plan = txPlan({spendVusd: undefined});
+    const plan = txPlan();
     expect((await exec.run(plan)).status).toBe("simulated");
     expect(plan.send).not.toHaveBeenCalled();
   });
 
   it("simulates only when live but no account is configured", async () => {
     const {exec} = execWith({txMode: "live"}, undefined);
-    const plan = txPlan({spendVusd: undefined});
+    const plan = txPlan();
     expect((await exec.run(plan)).status).toBe("simulated");
     expect(plan.send).not.toHaveBeenCalled();
   });
 
   it("broadcasts and reports sent when live with an account and the tx succeeds", async () => {
     const {exec} = execWith({txMode: "live"}, {address: KEEPER} as Account);
-    const plan = txPlan({spendVusd: undefined});
+    const plan = txPlan();
     const out = await exec.run(plan);
     expect(plan.send).toHaveBeenCalled();
     expect(out).toEqual({status: "sent", hash: "0xhash"});
@@ -122,7 +105,7 @@ describe("Executor.run gates", () => {
     const {exec} = execWith({txMode: "live"}, {address: KEEPER} as Account, {
       waitForTransactionReceipt: vi.fn().mockResolvedValue({status: "reverted", blockNumber: 999n}),
     });
-    const out = await exec.run(txPlan({spendVusd: undefined}));
+    const out = await exec.run(txPlan());
     expect(out.status).toBe("revert");
     expect(out.hash).toBe("0xhash");
     expect(out.detail).toContain("999");

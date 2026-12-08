@@ -1,0 +1,86 @@
+import {type Address, parseUnits} from "viem";
+
+export interface CurveHop {
+  pool: Address;
+  /** Pool index of the input coin. */
+  i: number;
+  /** Pool index of the output coin. */
+  j: number;
+  tokenOut: Address;
+  // Curve router `_swap_params` fields
+  swapType: number;
+  poolType: number;
+  nCoins: number;
+}
+
+/** A DEX swap, with its native Curve path. */
+export interface SwapRoute {
+  tokenIn: Address;
+  tokenOut: Address;
+  hops: CurveHop[];
+}
+
+/** All that is specific to one staked token; the rest of the bot is generic. */
+export interface Product {
+  name: string;
+  stakingVault: Address;
+  gateway: Address;
+  /** The token that the bot flash-loans and takes profit in. */
+  underlying: {address: Address; symbol: string; decimals: number};
+  /** Curve route from the underlying to the staked token. */
+  buyHops: CurveHop[];
+  /** Chainlink price of ETH in the underlying's unit of account (8 decimals), to price gas. */
+  ethPriceFeed: Address;
+  /** Flash loan sizes that the bot simulates each poll (underlying base units). */
+  probeAmounts: bigint[];
+}
+
+const USDC = {
+  address: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+  symbol: "USDC",
+  decimals: 6,
+} as const;
+const CRVUSD: Address = "0xf939E0A03FB07F59A73314E73794Be0E57ac1b4E";
+const SVUSD: Address = "0x476310E34D2810f7d79C43A74E4D79405bd7a925";
+
+/** Underlying -> staked token. */
+export function buyRoute({underlying, stakingVault, buyHops}: Product): SwapRoute {
+  return {tokenIn: underlying.address, tokenOut: stakingVault, hops: buyHops};
+}
+
+/** Staked token -> underlying: the buy route in reverse. */
+export function sellRoute(product: Product): SwapRoute {
+  const {tokenIn, tokenOut, hops} = buyRoute(product);
+  const tokensIn = [tokenIn, ...hops.map((h) => h.tokenOut)];
+  const reversed = hops.map((h, n) => ({...h, i: h.j, j: h.i, tokenOut: tokensIn[n]})).reverse();
+  return {tokenIn: tokenOut, tokenOut: tokenIn, hops: reversed};
+}
+
+export const SVUSD_PRODUCT: Product = {
+  name: "sVUSD",
+  stakingVault: SVUSD,
+  gateway: "0xDaD503f8B9d42bb7af3AfC588358D30163e4416F",
+  underlying: USDC,
+  buyHops: [
+    {
+      pool: "0x4DEcE678ceceb27446b35C672dC7d61F30bAD69E", // USDC/crvUSD
+      i: 0,
+      j: 1,
+      tokenOut: CRVUSD,
+      swapType: 1,
+      poolType: 1,
+      nCoins: 2,
+    },
+    {
+      pool: "0x659B7B5Dd7936BF2f2d198A87C1583049D1D91d3", // crvUSD/sVUSD, the only sVUSD venue
+      i: 0,
+      j: 1,
+      tokenOut: SVUSD,
+      swapType: 1,
+      poolType: 1,
+      nCoins: 2,
+    },
+  ],
+  ethPriceFeed: "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419", // ETH/USD
+  probeAmounts: ["1000", "5000", "10000", "25000"].map((x) => parseUnits(x, USDC.decimals)),
+};

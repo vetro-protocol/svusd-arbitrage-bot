@@ -1,13 +1,14 @@
-// Arbitrage: the thin wrapper over the custody contract. Reads pass through to readContract; the two
-// keeper writes are simulate/send thunks, and send refuses to run without a wallet (read-only mode).
+// Arbitrage: the thin wrapper over the contract. `execute` is a simulate/send pair, and send refuses
+// to run without a wallet (read-only mode).
 
 import type {Account, PublicClient, WalletClient} from "viem";
 import {describe, expect, it, vi} from "vitest";
 import {Arbitrage} from "../../src/arbitrage.js";
-import type {EntrySwap} from "../../src/swapBuilder.js";
+import type {Swap} from "../../src/swapBuilder.js";
+import {DIRECTIONS} from "../../src/types.js";
 import {ARB, KEEPER, RECEIVER} from "./helpers.js";
 
-const BUY: EntrySwap = {
+const SWAP: Swap = {
   target: RECEIVER,
   approveTarget: RECEIVER,
   swapCalldata: "0x",
@@ -39,24 +40,10 @@ function arbWith(
 }
 
 describe("Arbitrage reads", () => {
-  it("openRequestIds passes through", async () => {
-    const {arb, readContract} = arbWith({readValue: [1n, 2n]});
-    expect(await arb.openRequestIds()).toEqual([1n, 2n]);
+  it("isKeeper forwards its arg", async () => {
+    const {arb, readContract} = arbWith({readValue: true});
+    expect(await arb.isKeeper(KEEPER)).toBe(true);
     expect(readContract).toHaveBeenCalledWith(
-      expect.objectContaining({functionName: "openRequestIds"}),
-    );
-  });
-
-  it("lockedVusdOf and isKeeper forward their args", async () => {
-    const locked = arbWith({readValue: 100n});
-    expect(await locked.arb.lockedVusdOf(5n)).toBe(100n);
-    expect(locked.readContract).toHaveBeenCalledWith(
-      expect.objectContaining({functionName: "lockedVusdOf", args: [5n]}),
-    );
-
-    const keeper = arbWith({readValue: true});
-    expect(await keeper.arb.isKeeper(KEEPER)).toBe(true);
-    expect(keeper.readContract).toHaveBeenCalledWith(
       expect.objectContaining({functionName: "isKeeper", args: [KEEPER]}),
     );
   });
@@ -71,13 +58,13 @@ describe("Arbitrage reads", () => {
 });
 
 describe("Arbitrage writes", () => {
-  it("openPosition().simulate forwards fn, args, and account", async () => {
+  it.each(DIRECTIONS)("execute(%s).simulate calls that contract function", async (direction) => {
     const {arb, simulateContract} = arbWith();
-    await arb.openPosition(1_000n, BUY, 5n).simulate();
+    await arb.execute(direction, RECEIVER, 1_000n, SWAP, 5n).simulate();
     expect(simulateContract).toHaveBeenCalledWith(
       expect.objectContaining({
-        functionName: "openPosition",
-        args: [1_000n, BUY, 5n],
+        functionName: direction,
+        args: [RECEIVER, 1_000n, SWAP, 5n],
         account: {address: KEEPER},
       }),
     );
@@ -88,13 +75,15 @@ describe("Arbitrage writes", () => {
       hasWallet: true,
       simulateReturn: {request: {tag: "built"}},
     });
-    expect(await arb.settlePosition(9n).send()).toBe("0xhash");
+    expect(await arb.execute("buyAndRedeem", RECEIVER, 1_000n, SWAP, 5n).send()).toBe("0xhash");
     expect(writeContract).toHaveBeenCalledWith({tag: "built"});
   });
 
   it("send refuses without a wallet client (read-only mode)", async () => {
     const {arb} = arbWith({hasWallet: false});
-    await expect(arb.settleClaimablePositions(20n).send()).rejects.toThrow("no wallet client");
+    await expect(arb.execute("buyAndRedeem", RECEIVER, 1_000n, SWAP, 5n).send()).rejects.toThrow(
+      "no wallet client",
+    );
   });
 
   it("simulates and sends at one shared gas limit, estimate plus margin", async () => {
@@ -103,7 +92,7 @@ describe("Arbitrage writes", () => {
       gasEstimate: 100_000n,
       simulateReturn: {request: {tag: "built"}},
     });
-    const plan = arb.openPosition(1_000n, BUY, 5n);
+    const plan = arb.execute("buyAndRedeem", RECEIVER, 1_000n, SWAP, 5n);
     await plan.simulate();
     await plan.send();
 
@@ -118,7 +107,7 @@ describe("Arbitrage writes", () => {
 
   it("omits the gas limit in read-only mode rather than estimating", async () => {
     const {arb, simulateContract, estimateContractGas} = arbWith({hasWallet: false});
-    await arb.openPosition(1_000n, BUY, 5n).simulate();
+    await arb.execute("buyAndRedeem", RECEIVER, 1_000n, SWAP, 5n).simulate();
     expect(estimateContractGas).not.toHaveBeenCalled();
     expect(simulateContract).toHaveBeenCalledWith(expect.objectContaining({gas: undefined}));
   });

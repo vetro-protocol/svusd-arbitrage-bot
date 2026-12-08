@@ -1,145 +1,150 @@
-import {type Address, formatEther, type PublicClient, parseAbi} from "viem";
+import {type Address, formatUnits, type PublicClient, parseAbi} from "viem";
 import type {Config} from "./config.js";
-import {ETH_USD_FEED} from "./constants.js";
 import {perGasWei} from "./gas.js";
-import {quoteEntry} from "./quote.js";
+import type {Gateway} from "./gateway.js";
+import {buyRoute, type Product, sellRoute} from "./products.js";
 import {errorText} from "./redact.js";
-import type {EntryPlan, EntryRouter} from "./router.js";
+import type {SwapPlan, SwapRouter} from "./router.js";
 import type {StakingVault} from "./stakingVault.js";
-import type {Opportunity, VaultState} from "./types.js";
+import {DIRECTIONS, type Direction, type Opportunity} from "./types.js";
 
-/** Chainlink ETH/USD, 8 decimals; `updatedAt` feeds the staleness check. */
-const ETH_USD_ABI = parseAbi([
+const PRICE_FEED_ABI = parseAbi([
   "function latestRoundData() view returns (uint80 roundId, int256 answer, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound)",
 ]);
-/** Reject an ETH/USD reading older than this; well past the feed's ~1h heartbeat. */
-const ETH_USD_MAX_STALENESS_S = 3 * 3600;
+const PRICE_FEED_DECIMALS = 8;
+const ETH_DECIMALS = 18;
+/** Reject an ETH price older than this; well past the feed's ~1h heartbeat. */
+const MAX_PRICE_AGE_S = 3 * 3600;
 
-/** An opportunity plus the winning venue's plan, so the open job can rebuild the exact swap. */
-export interface EvaluatedOpportunity extends Opportunity {
-  plan: EntryPlan;
+function ceilDiv(a: bigint, b: bigint): bigint {
+  return (a + b - 1n) / b;
+}
+
+interface Quote {
+  plan: SwapPlan;
+  amountOut: bigint;
 }
 
 /**
- * The economic core. For each probe size it simulates the VUSD-native round trip
- * through real on-chain quotes and reports the NET spread:
- *
- *   VUSD  --best venue--> sVUSD                        (entry, impact included)
- *   sVUSD --requestRedeem--> VUSD locked at rate       (fixed for 7 days)
- *   VUSD  --claimWithdraw--> reserves                  (no exit swap, no Gateway)
- *
- * Profit (VUSD) = vusdLocked − vusdAmount − gas, then minus a prudence buffer. The
- * spread is VUSD-denominated and fixed at open, so VUSD depeg does not erode it.
- *
- * The gate mirrors the contract's `open` floor (spent + max(minProfit, bps)), so
- * the monitor never flags an opportunity the on-chain contract would reject.
+ * Vault yield makes a deposit mint fewer shares than quoted a moment before, and the swap calldata
+ * has a fixed amount. So sell 0.1 bps less than quoted, or the swap would ask for shares we lack.
  */
+const UNSOLD_SHARE_DIVISOR = 100_000n;
+
+/** The economic core: simulates each trade size, in both directions, through real on-chain quotes. */
 export class Monitor {
   constructor(
     private config: Config,
-    private router: EntryRouter,
+    private product: Product,
+    private router: SwapRouter,
     private vault: StakingVault,
-    private publicClient?: PublicClient,
+    private gateway: Gateway,
+    private publicClient: PublicClient,
   ) {}
 
-  async readVault(): Promise<VaultState> {
-    return this.vault.readState(this.config.arbitrageAddress as Address | undefined);
+  /** Minting is open to all, but redemptions are only instant for a whitelisted account. */
+  async canExecute(direction: Direction, account: Address): Promise<boolean> {
+    if (direction === "mintAndSell") return true;
+    const [vaultOk, gatewayOk] = await Promise.all([
+      this.vault.canInstantRedeem(account),
+      this.gateway.canInstantRedeem(account),
+    ]);
+    return vaultOk && gatewayOk;
   }
 
   /**
-   * Live round-trip gas cost in VUSD: `gasPrice * gasUnitsPerRoundTrip * ETH/USD` (gas is paid in
-   * ETH, profit is VUSD). Returns null when it can't be priced safely; null pauses opens while
-   * settles, which never price gas, keep running. No guessed static fallback.
+   * Live gas cost of a trade in underlying base units: `gasPrice * gasUnits * ETH price`. Returns
+   * null when it can't be priced safely, which pauses trades. No guessed static fallback.
    */
-  async currentGasCostVusd(): Promise<bigint | null> {
-    if (!this.publicClient) return null;
+  async currentGasCost(): Promise<bigint | null> {
     try {
       const [gasPriceWei, round] = await Promise.all([
         perGasWei(this.publicClient),
         this.publicClient.readContract({
-          address: ETH_USD_FEED,
-          abi: ETH_USD_ABI,
+          address: this.product.ethPriceFeed,
+          abi: PRICE_FEED_ABI,
           functionName: "latestRoundData",
         }),
       ]);
-      const [, ethUsd, , updatedAt] = round;
-      if (gasPriceWei <= 0n || ethUsd <= 0n) return null;
+      const [, ethPrice, , updatedAt] = round;
+      if (gasPriceWei <= 0n || ethPrice <= 0n) return null;
       // Mirror the executor's broadcast cap so the two never disagree on what's actionable.
       if (gasPriceWei > BigInt(this.config.maxGasPriceGwei) * 1_000_000_000n) return null;
       const ageS = Math.floor(Date.now() / 1000) - Number(updatedAt);
-      if (ageS > ETH_USD_MAX_STALENESS_S) return null;
-      // gasPriceWei (1e18 ETH) * gasUnits = wei of ETH; * ethUsd (1e8) / 1e8 = VUSD base units (1e18).
-      const gasCostWei = gasPriceWei * BigInt(this.config.gasUnitsPerRoundTrip);
-      return (gasCostWei * ethUsd) / 100_000_000n;
+      if (ageS > MAX_PRICE_AGE_S) return null;
+
+      const gasCostWei = gasPriceWei * BigInt(this.config.gasUnits);
+      const scale =
+        10n ** BigInt(ETH_DECIMALS + PRICE_FEED_DECIMALS - this.product.underlying.decimals);
+      return ceilDiv(gasCostWei * ethPrice, scale);
     } catch (e) {
-      console.warn(`  gas price/ETH-USD read failed, pausing opens: ${errorText(e)}`);
+      console.warn(`  gas/ETH price read failed, pausing trades: ${errorText(e)}`);
       return null;
     }
   }
 
-  /**
-   * Simulate one probe size. Returns null with no venue quote or unpriceable gas. Prices gas live
-   * unless a cost is passed (explicit null = unpriceable).
-   */
+  /** Simulate one size. Returns null when there is no quote. */
   async evaluate(
-    vusdAmount: bigint,
+    direction: Direction,
+    amountIn: bigint,
     minProfitBps: number,
-    gasCostVusd?: bigint | null,
-  ): Promise<EvaluatedOpportunity | null> {
-    // Buy sVUSD on the best venue (impact included), then the VUSD requestRedeem would lock for it.
-    const quote = await quoteEntry(this.router, this.vault, vusdAmount);
+    gasCost: bigint,
+  ): Promise<Opportunity | null> {
+    const quote = await (direction === "buyAndRedeem"
+      ? this.quoteBuyAndRedeem(amountIn)
+      : this.quoteMintAndSell(amountIn));
     if (!quote) return null;
-    const {shares: sharesOut, locked: vusdLocked, plan} = quote;
-    if (sharesOut <= 0n || vusdLocked <= 0n) return null;
+    const {plan, amountOut} = quote;
 
-    // Money math in base units so the gate is bit-exact with the contract; only prices and
-    // bps (ratios, not amounts) are floats, derived for display.
-    const gasCost = gasCostVusd === undefined ? await this.currentGasCostVusd() : gasCostVusd;
-    if (gasCost === null) return null;
-    const grossProfitVusd = vusdLocked - vusdAmount;
-    const netProfitVusd = grossProfitVusd - gasCost;
-    const buffer = (vusdAmount * BigInt(this.config.bufferBps)) / 10_000n;
-    const netProfitAfterBufferVusd = netProfitVusd - buffer;
-
-    // Mirror the contract's static floor exactly: spent + ceilDiv(spent*bps, 1e4). The per-open
-    // minProfit the job derives from a fresh quote is self-consistent with this, so it never binds here.
-    const bpsFloor = (vusdAmount * BigInt(minProfitBps) + 9_999n) / 10_000n;
-    const contractFloorVusd = vusdAmount + bpsFloor;
-    const meetsContractFloor = vusdLocked >= contractFloorVusd;
-
-    const size = Number(formatEther(vusdAmount));
-    const dexBuyPrice = size / Number(formatEther(sharesOut));
-    const grossSpreadBps = (Number(formatEther(grossProfitVusd)) / size) * 10_000;
+    const grossProfit = amountOut - amountIn;
+    const netProfit = grossProfit - gasCost;
+    // Mirror the contract's floor exactly, so that we never flag a trade it would reject.
+    const contractFloor = ceilDiv(amountIn * BigInt(minProfitBps), 10_000n);
 
     return {
-      vusdAmount,
-      sharesOut,
-      dexBuyPrice,
-      vusdLocked,
-      grossProfitVusd,
-      grossSpreadBps,
-      netProfitVusd,
-      netProfitAfterBufferVusd,
-      contractFloorVusd,
-      profitable: meetsContractFloor && netProfitAfterBufferVusd >= 0n,
+      direction,
+      amountIn,
+      amountOut,
+      grossProfit,
+      grossSpreadBps: Number((grossProfit * 1_000_000n) / amountIn) / 100,
+      netProfit,
+      profitable: grossProfit >= contractFloor && netProfit > 0n,
       plan,
     };
   }
 
-  /** Evaluate every configured probe size against `minProfitBps`. Best (highest buffered net) first. */
-  async scan(minProfitBps: number, gasCostVusd?: bigint | null): Promise<EvaluatedOpportunity[]> {
-    // Price gas once per tick; all probes share it.
-    const gasCost = gasCostVusd === undefined ? await this.currentGasCostVusd() : gasCostVusd;
+  private async quoteBuyAndRedeem(amountIn: bigint): Promise<Quote | null> {
+    const plan = await this.router.bestSwap(buyRoute(this.product), amountIn);
+    if (!plan) return null;
+    const pegged = await this.vault.previewRedeem(plan.amountOut);
+    const amountOut = await this.gateway.previewRedeem(this.product.underlying.address, pegged);
+    return {plan, amountOut};
+  }
+
+  private async quoteMintAndSell(amountIn: bigint): Promise<Quote | null> {
+    const pegged = await this.gateway.previewDeposit(this.product.underlying.address, amountIn);
+    const shares = await this.vault.previewDeposit(pegged);
+    const sold = shares - ceilDiv(shares, UNSOLD_SHARE_DIVISOR);
+    const plan = await this.router.bestSwap(sellRoute(this.product), sold);
+    return plan && {plan, amountOut: plan.amountOut};
+  }
+
+  /** Evaluate every probe size in both directions. Highest net profit first. */
+  async scan(minProfitBps: number, gasCost: bigint): Promise<Opportunity[]> {
+    const probes = DIRECTIONS.flatMap((direction) =>
+      this.product.probeAmounts.map((amountIn) => ({direction, amountIn})),
+    );
     const results = await Promise.all(
-      this.config.probeAmounts.map((a) =>
-        this.evaluate(a, minProfitBps, gasCost).catch((e) => {
-          console.warn(`  probe ${formatEther(a)}: quote failed: ${errorText(e)}`);
+      probes.map(({direction, amountIn}) =>
+        this.evaluate(direction, amountIn, minProfitBps, gasCost).catch((e) => {
+          const size = formatUnits(amountIn, this.product.underlying.decimals);
+          console.warn(`  probe ${direction} ${size}: quote failed: ${errorText(e)}`);
           return null;
         }),
       ),
     );
     return results
-      .filter((o): o is EvaluatedOpportunity => o !== null)
-      .sort((a, b) => Number(b.netProfitAfterBufferVusd - a.netProfitAfterBufferVusd));
+      .filter((o): o is Opportunity => o !== null)
+      .sort((a, b) => Number(b.netProfit - a.netProfit));
   }
 }

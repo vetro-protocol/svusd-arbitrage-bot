@@ -1,28 +1,22 @@
-// loadConfig: zod parsing/validation. Money keeps full 18-dp precision via parseEther, bps knobs
-// are bounded, probe sizes are cleaned+sorted, and live mode requires a key (the address defaults
-// from constants).
+// loadConfig: zod parsing/validation. Bps knobs are bounded, and live mode requires a key and an address.
 
-import {parseEther, zeroAddress} from "viem";
+import {zeroAddress} from "viem";
 import {afterEach, describe, expect, it, vi} from "vitest";
 import {loadConfig} from "../../src/config.js";
-import {ARBITRAGE_ADDRESS} from "../../src/constants.js";
 
 // Every knob loadConfig reads; neutralized to "" so ambient shell env can't skew a defaults test.
 const KNOBS = [
   "PRIVATE_KEY",
   "ARBITRAGE_ADDRESS",
   "MIN_PROFIT_BPS",
-  "BUFFER_BPS",
+  "GAS_UNITS",
   "MAX_GAS_PRICE_GWEI",
-  "PROBE_SIZES_VUSD",
   "POLL_INTERVAL_MS",
-  "SETTLE_BATCH_CAP",
   "PORT",
   "HEALTH_STALE_MS",
   "TX_MODE",
   "PAUSED",
-  "MAX_TX_SPEND_VUSD",
-  "ENTRY_SLIPPAGE_BPS",
+  "SLIPPAGE_BPS",
   "ENABLE_AGGREGATORS",
   "ONEINCH_API_KEY",
   "LIFI_API_KEY",
@@ -47,72 +41,42 @@ describe("loadConfig defaults", () => {
     expect(c.txMode).toBe("dry-run");
     expect(c.paused).toBe(false);
     expect(c.minProfitBps).toBe(0);
-    expect(c.bufferBps).toBe(30);
     expect(c.maxGasPriceGwei).toBe(40);
-    expect(c.entrySlippageBps).toBe(50);
-    expect(c.settleBatchCap).toBe(20);
+    expect(c.slippageBps).toBe(50);
     expect(c.port).toBe(10_000);
-    expect(c.maxTxSpendVusd).toBe(parseEther("10000"));
-    expect(c.gasUnitsPerRoundTrip).toBe(810_000);
-    expect(c.probeAmounts).toEqual([
-      parseEther("1000"),
-      parseEther("5000"),
-      parseEther("10000"),
-      parseEther("25000"),
-    ]);
+    expect(c.gasUnits).toBe(1_200_000);
     expect(c.enableAggregators).toBe(false);
   });
 });
 
-describe("loadConfig money precision", () => {
-  it("parses decimals through parseEther, keeping sub-wei-safe precision", () => {
-    expect(loadWith({MAX_TX_SPEND_VUSD: "0.000000000000000001"}).maxTxSpendVusd).toBe(1n);
-    expect(loadWith({MAX_TX_SPEND_VUSD: "12345.678"}).maxTxSpendVusd).toBe(parseEther("12345.678"));
-  });
-
-  it("rejects a non-decimal money value", () => {
-    expect(() => loadWith({MAX_TX_SPEND_VUSD: "1e18"})).toThrow();
+describe("loadConfig health window", () => {
+  it("defaults to more than the receipt timeout", () => {
+    expect(loadWith({}).healthStaleMs).toBe(300_000);
   });
 });
 
 describe("loadConfig bounded knobs", () => {
-  it("caps entry slippage at 20% (2000 bps)", () => {
-    expect(loadWith({ENTRY_SLIPPAGE_BPS: "2000"}).entrySlippageBps).toBe(2000);
-    expect(() => loadWith({ENTRY_SLIPPAGE_BPS: "2001"})).toThrow();
+  it("caps slippage at 20% (2000 bps)", () => {
+    expect(loadWith({SLIPPAGE_BPS: "2000"}).slippageBps).toBe(2000);
+    expect(() => loadWith({SLIPPAGE_BPS: "2001"})).toThrow();
   });
 
   it("caps bps knobs at 10000", () => {
-    expect(() => loadWith({BUFFER_BPS: "10001"})).toThrow();
-  });
-
-  it("requires a positive integer settle batch cap", () => {
-    expect(loadWith({SETTLE_BATCH_CAP: "5"}).settleBatchCap).toBe(5);
-    expect(() => loadWith({SETTLE_BATCH_CAP: "0"})).toThrow();
-    expect(() => loadWith({SETTLE_BATCH_CAP: "abc"})).toThrow();
-  });
-});
-
-describe("loadConfig probe sizes", () => {
-  it("drops junk and sorts ascending, straight to wei", () => {
-    const c = loadWith({PROBE_SIZES_VUSD: "5000, 1000, junk, 2000"});
-    expect(c.probeAmounts).toEqual([parseEther("1000"), parseEther("2000"), parseEther("5000")]);
+    expect(() => loadWith({MIN_PROFIT_BPS: "10001"})).toThrow();
   });
 });
 
 describe("loadConfig live-mode refinements", () => {
-  it("accepts a private key alone, defaulting the address from constants", () => {
-    const c = loadWith({PRIVATE_KEY: KEY});
-    expect(c.arbitrageAddress).toBe(ARBITRAGE_ADDRESS);
+  it("leaves the address unset until the contract is deployed", () => {
+    expect(loadWith({PRIVATE_KEY: KEY}).arbitrageAddress).toBeUndefined();
   });
 
   it("rejects TX_MODE=live without a private key", () => {
     expect(() => loadWith({TX_MODE: "live"})).toThrow();
   });
 
-  it("accepts TX_MODE=live with only a key, defaulting the address from constants", () => {
-    const c = loadWith({TX_MODE: "live", PRIVATE_KEY: KEY});
-    expect(c.txMode).toBe("live");
-    expect(c.arbitrageAddress).toBe(ARBITRAGE_ADDRESS);
+  it("rejects TX_MODE=live without an address", () => {
+    expect(() => loadWith({TX_MODE: "live", PRIVATE_KEY: KEY})).toThrow();
   });
 
   it("rejects TX_MODE=live with a zero-address override", () => {

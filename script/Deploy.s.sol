@@ -4,63 +4,47 @@ pragma solidity 0.8.30;
 import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
 
-import {SVusdArbitrage} from "../contracts/SVusdArbitrage.sol";
+import {Arbitrage} from "../contracts/Arbitrage.sol";
+import {IMorpho} from "../contracts/interfaces/IMorpho.sol";
+import {IStakingVault} from "../contracts/interfaces/IStakingVault.sol";
 
-/// @notice Deploy SVusdArbitrage, set the profit floor as the temporary deployer-owner, then hand
-///         ownership to OWNER via Ownable2Step. OWNER must call acceptOwnership() to finish the
-///         handoff.
-///
-/// Post-deploy the contract holds zero reserves: fund it by transferring VUSD directly to the
-/// deployed address (it custodies reserves; there is no deposit function). With MIN_PROFIT_BPS at
-/// the default 30 (0.30%) the bot will not open until the spread clears that floor, so a quiet
-/// keeper is expected, not stuck. Leave MIN_PROFIT_BPS > 0 in production: at 0 the profit guarantee
-/// rests entirely on the keeper's per-call floor.
+/// @notice Deploy one Arbitrage instance. See DEPLOY.md.
 ///
 /// Env inputs:
-///   BENEFICIARY     cold Safe that receives realized profit at settle
-///   KEEPER          hot bot EOA (the keeper signer)
-///   OWNER           governance Safe (final owner); if == deployer, ownership is kept
-///   MIN_PROFIT_BPS  profit floor in bps (optional, default 30)
-///
-/// Run:
-///   forge script script/Deploy.s.sol:Deploy --rpc-url "$ETHEREUM_RPC_URL" \
-///     --private-key "$DEPLOYER_KEY" --broadcast --verify --etherscan-api-key "$KEY"
-/// Fork dry-run: same command without --broadcast --verify.
+///   STAKING_VAULT          vault to arbitrage (e.g. sVUSD)
+///   BENEFICIARY            cold Safe that receives the profit
+///   KEEPER                 hot bot EOA
+///   OWNER                  governance Safe
+///   DEPLOY_MIN_PROFIT_BPS  profit floor in bps (optional, default 30). Not MIN_PROFIT_BPS, which is for the bot
 contract Deploy is Script {
-    // Mainnet ground truth (mirrors src/constants.ts).
-    address constant SVUSD = 0x476310E34D2810f7d79C43A74E4D79405bd7a925;
+    IMorpho constant MORPHO = IMorpho(0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb);
 
-    error OwnerIsZero();
+    error MinProfitBpsIsZero();
 
-    function run() external returns (SVusdArbitrage arb) {
-        address beneficiary = vm.envAddress("BENEFICIARY");
-        address keeper = vm.envAddress("KEEPER");
-        address owner = vm.envAddress("OWNER");
-        uint256 minProfitBps = vm.envOr("MIN_PROFIT_BPS", uint256(30));
+    function run() external returns (Arbitrage _arbitrage) {
+        address _stakingVault = vm.envAddress("STAKING_VAULT");
+        address _beneficiary = vm.envAddress("BENEFICIARY");
+        address _keeper = vm.envAddress("KEEPER");
+        address _owner = vm.envAddress("OWNER");
+        uint256 _minProfitBps = vm.envOr("DEPLOY_MIN_PROFIT_BPS", uint256(30));
+        if (_minProfitBps == 0) revert MinProfitBpsIsZero();
 
-        // A zero OWNER would make transferOwnership a no-op (Ownable2Step reads it as "clear pending"),
-        // silently leaving the deployer as permanent owner. Fail loudly instead.
-        if (owner == address(0)) revert OwnerIsZero();
+        vm.broadcast();
+        _arbitrage = new Arbitrage({
+            stakingVault_: IStakingVault(_stakingVault),
+            morpho_: MORPHO,
+            beneficiary_: _beneficiary,
+            keeper_: _keeper,
+            owner_: _owner,
+            minProfitBps_: _minProfitBps
+        });
 
-        address deployer = msg.sender;
-        bool handoff = owner != deployer;
-
-        vm.startBroadcast();
-        arb = new SVusdArbitrage(SVUSD, beneficiary, keeper, deployer);
-        arb.setMinProfitBps(minProfitBps);
-        // Skip a self-transfer, which would leave a dangling pending owner.
-        if (handoff) arb.transferOwnership(owner);
-        vm.stopBroadcast();
-
-        console.log("SVusdArbitrage :", address(arb));
-        console.log("beneficiary    :", beneficiary);
-        console.log("keeper         :", keeper);
-        console.log("minProfitBps   :", minProfitBps);
-        if (handoff) {
-            console.log("pending owner  :", owner);
-            console.log("(governance must call acceptOwnership to finish the handoff)");
-        } else {
-            console.log("owner          :", deployer, "(deployer retains ownership)");
-        }
+        console.log("Arbitrage    :", address(_arbitrage));
+        console.log("stakingVault :", _stakingVault);
+        console.log("peggedToken  :", address(_arbitrage.peggedToken()));
+        console.log("owner        :", _owner);
+        console.log("beneficiary  :", _beneficiary);
+        console.log("keeper       :", _keeper);
+        console.log("minProfitBps :", _minProfitBps);
     }
 }
