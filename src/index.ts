@@ -5,6 +5,7 @@ import {mainnet} from "viem/chains";
 import {type AggregatorAdapter, LiFiAdapter, OneInchAdapter} from "./aggregators.js";
 import {Arbitrage} from "./arbitrage.js";
 import {loadConfig} from "./config.js";
+import {FLASHBOTS_PROTECT_RPC} from "./constants.js";
 import {CurveQuoter} from "./curve.js";
 import {Executor} from "./executor.js";
 import {Gateway} from "./gateway.js";
@@ -15,6 +16,7 @@ import {errorText, registerSecrets} from "./redact.js";
 import {SwapRouter} from "./router.js";
 import {Health, startHealthServer} from "./server.js";
 import {StakingVault} from "./stakingVault.js";
+import {privateSendTransport} from "./transport.js";
 import type {Opportunity} from "./types.js";
 
 const product = SVUSD_PRODUCT;
@@ -32,6 +34,7 @@ function banner(mode: string, cfg: ReturnType<typeof loadConfig>, floor: string)
   console.log(`  Mode:        ${mode}`);
   console.log(`  Floor:       ${floor}`);
   console.log(`  Slippage:    ${cfg.slippageBps} bps`);
+  console.log("  Broadcast:   Flashbots Protect (private)");
   const venues = ["curve", ...buildAggregators(cfg).map((a) => a.name)];
   console.log(`  Venues:      ${venues.join(", ")}`);
   console.log(
@@ -84,14 +87,21 @@ async function main() {
   if (cfg.arbitrageAddress) {
     const account = cfg.privateKey ? privateKeyToAccount(normalizeKey(cfg.privateKey)) : undefined;
     const walletClient = account
-      ? createWalletClient({account, chain: mainnet, transport: http(cfg.rpcUrl)})
+      ? createWalletClient({
+          account,
+          chain: mainnet,
+          // Broadcasts go only to Flashbots Protect; never the public mempool.
+          transport: privateSendTransport(http(cfg.rpcUrl), http(FLASHBOTS_PROTECT_RPC)),
+        })
       : undefined;
     arb = new Arbitrage(cfg.arbitrageAddress as Address, publicClient, walletClient, account);
     if (account) {
       const executor = new Executor(cfg, publicClient, account);
       jobs = new Jobs(cfg, product, arb, executor, monitor);
       const isKeeper = await arb.isKeeper(account.address);
-      console.log(`  executor: ${account.address} keeper=${isKeeper} arb=${cfg.arbitrageAddress}`);
+      console.log(
+        `  executor: ${account.address} keeper=${isKeeper} arb=${cfg.arbitrageAddress} broadcast=flashbots-protect`,
+      );
       if (!isKeeper)
         console.warn("  ⚠ signer is NOT an enrolled keeper; trades will revert in simulation");
     }

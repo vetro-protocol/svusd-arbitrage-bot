@@ -71,6 +71,7 @@ that runs the poll loop and serves `GET /status` for the health check.
 - **Secrets** (`ETHEREUM_RPC_URL`, `PRIVATE_KEY`) are `sync:false`: set them in the Render
   dashboard, never in git. `ARBITRAGE_ADDRESS` defaults from `src/constants.ts`; set it (also
   `sync:false`) only to override that default, e.g. a redeploy.
+- **Private broadcast.** Live trades are always sent privately through Flashbots Protect (mainnet only); there is no public-mempool path.
 - **Operational toggles** (`TX_MODE`, `PAUSED`) are also `sync:false`, so they are
   dashboard-owned and a deploy never reverts a hand-flip. Both default safe when
   unset (dry-run, unpaused); set `TX_MODE=live` once you have watched a dry-run tick.

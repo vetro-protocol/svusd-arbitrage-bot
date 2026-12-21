@@ -67,7 +67,7 @@ export class Executor {
     }
 
     const hash = await plan.send();
-    this.log(plan.label, `broadcast ${hash}, waiting…`);
+    this.log(plan.label, `broadcast privately via Flashbots ${hash}, waiting…`);
     const receipt = await this.client.waitForTransactionReceipt({hash});
     this.log(plan.label, `mined in block ${receipt.blockNumber} (status ${receipt.status})`);
     // Simulation passing does not guarantee inclusion succeeds: state can move under the tx.

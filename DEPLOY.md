@@ -61,6 +61,8 @@ forge script script/Deploy.s.sol:Deploy --rpc-url "$ETHEREUM_RPC_URL" \
 3. Run with `PRIVATE_KEY` set and `TX_MODE=dry-run`. Watch at least one tick.
 4. Set `TX_MODE=live`.
 
+Live trades are always sent privately through Flashbots Protect (mainnet only); there is no public-mempool path.
+
 The bot is quiet when there is no profitable trade. This is correct.
 
 To stop the bot, set `PAUSED=true`. To disable the contract, remove both whitelist entries.
