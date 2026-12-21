@@ -55,6 +55,14 @@ describe("Arbitrage reads", () => {
       expect.objectContaining({functionName: "minProfitBps"}),
     );
   });
+
+  it("stakingVault passes through", async () => {
+    const {arb, readContract} = arbWith({readValue: RECEIVER});
+    expect(await arb.stakingVault()).toBe(RECEIVER);
+    expect(readContract).toHaveBeenCalledWith(
+      expect.objectContaining({functionName: "stakingVault"}),
+    );
+  });
 });
 
 describe("Arbitrage writes", () => {

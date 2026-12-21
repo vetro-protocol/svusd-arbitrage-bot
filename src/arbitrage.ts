@@ -15,6 +15,7 @@ const ARBITRAGE_ABI = parseAbi([
   "function mintAndSell(address underlying, uint256 amount, SwapParams sell, uint256 minProfit) returns (uint256 profit)",
   "function isKeeper(address account) view returns (bool)",
   "function minProfitBps() view returns (uint256)",
+  "function stakingVault() view returns (address)",
 ]);
 
 /**
@@ -48,6 +49,15 @@ export class Arbitrage {
       address: this.address,
       abi: ARBITRAGE_ABI,
       functionName: "minProfitBps",
+    });
+  }
+
+  /** The staking vault the contract was deployed for (immutable). */
+  stakingVault(): Promise<Address> {
+    return this.publicClient.readContract({
+      address: this.address,
+      abi: ARBITRAGE_ABI,
+      functionName: "stakingVault",
     });
   }
 

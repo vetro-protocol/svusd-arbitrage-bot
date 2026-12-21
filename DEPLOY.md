@@ -56,7 +56,7 @@ forge script script/Deploy.s.sol:Deploy --rpc-url "$ETHEREUM_RPC_URL" \
 ## 5. Go live
 
 1. Set `ARBITRAGE_ADDRESS` in `src/constants.ts` and commit it. Remove any old `ARBITRAGE_ADDRESS` override
-   in Render.
+   in Render. The bot refuses to start if the contract's `stakingVault()` is not the product's vault.
 2. Send ETH to the keeper for gas.
 3. Run with `PRIVATE_KEY` set and `TX_MODE=dry-run`. Watch at least one tick.
 4. Set `TX_MODE=live`.

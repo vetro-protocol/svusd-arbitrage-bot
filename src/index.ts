@@ -1,5 +1,12 @@
 import "dotenv/config";
-import {type Address, createPublicClient, createWalletClient, formatUnits, http} from "viem";
+import {
+  type Address,
+  createPublicClient,
+  createWalletClient,
+  formatUnits,
+  http,
+  isAddressEqual,
+} from "viem";
 import {privateKeyToAccount} from "viem/accounts";
 import {mainnet} from "viem/chains";
 import {type AggregatorAdapter, LiFiAdapter, OneInchAdapter} from "./aggregators.js";
@@ -95,6 +102,14 @@ async function main() {
         })
       : undefined;
     arb = new Arbitrage(cfg.arbitrageAddress as Address, publicClient, walletClient, account);
+    // A contract built for another vault looks healthy (keeper, floor) but can never trade:
+    // refuse to start, in monitor-only mode too. Catches a stale ARBITRAGE_ADDRESS override.
+    const arbVault = await arb.stakingVault();
+    if (!isAddressEqual(arbVault, product.stakingVault))
+      throw new Error(
+        `ARBITRAGE_ADDRESS ${cfg.arbitrageAddress} is built for staking vault ${arbVault}, ` +
+          `not ${product.name} (${product.stakingVault}); remove any stale ARBITRAGE_ADDRESS override`,
+      );
     if (account) {
       const executor = new Executor(cfg, publicClient, account);
       jobs = new Jobs(cfg, product, arb, executor, monitor);
