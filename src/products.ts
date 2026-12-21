@@ -82,5 +82,5 @@ export const SVUSD_PRODUCT: Product = {
     },
   ],
   ethPriceFeed: "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419", // ETH/USD
-  probeAmounts: ["1000", "5000", "10000", "25000"].map((x) => parseUnits(x, USDC.decimals)),
+  probeAmounts: ["1000", "3000", "5000", "10000", "25000"].map((x) => parseUnits(x, USDC.decimals)),
 };
