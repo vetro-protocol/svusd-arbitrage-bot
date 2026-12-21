@@ -4,6 +4,7 @@ pragma solidity 0.8.30;
 import {Test} from "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 
@@ -63,7 +64,6 @@ contract ReentrantRouter {
 
 abstract contract ArbitrageTestBase is Test {
     IMorpho constant MORPHO = IMorpho(0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb);
-    address constant GOVERNOR = 0x6649Ddb5c7e52348b73c8bBdD2A1cbA630b7AaEA;
     uint256 constant MIN_PROFIT_BPS = 30;
 
     IStakingVault stakingVault;
@@ -90,10 +90,19 @@ abstract contract ArbitrageTestBase is Test {
         arbitrage = new Arbitrage(stakingVault, MORPHO, beneficiary, keeper, owner, MIN_PROFIT_BPS);
         gateway = arbitrage.peggedToken().gateway();
 
-        vm.startPrank(GOVERNOR);
+        vm.prank(_vaultOwner());
         IVaultAdmin(address(stakingVault)).updateInstantWithdrawWhitelist(address(arbitrage), true);
+        vm.prank(_gatewayOwner());
         IGatewayAdmin(gateway).addToInstantRedeemWhitelist(address(arbitrage));
-        vm.stopPrank();
+    }
+
+    /// @dev Read on-chain, so that the tests keep working when ownership moves
+    function _vaultOwner() internal view returns (address) {
+        return Ownable(address(stakingVault)).owner();
+    }
+
+    function _gatewayOwner() internal view returns (address) {
+        return Ownable(gateway).owner();
     }
 
     function _swapParams(address target_, address approveTarget_, bytes memory data_)
@@ -128,6 +137,11 @@ abstract contract ArbitrageTestBase is Test {
     function _expectedProfit(uint256 shares_) internal view returns (uint256) {
         uint256 _pegged = IVaultAdmin(address(stakingVault)).previewRedeem(shares_);
         return IGatewayAdmin(gateway).previewRedeem(address(underlying), _pegged) - amount;
+    }
+
+    /// @dev `bps_` of `amount`, rounded up as the contract does
+    function _bps(uint256 bps_) internal view returns (uint256) {
+        return Math.mulDiv(amount, bps_, 10_000, Math.Rounding.Ceil);
     }
 
     function _updateMinProfitBps(uint256 bps_) internal {
@@ -215,7 +229,7 @@ abstract contract ArbitrageForkTest is ArbitrageTestBase {
         amountIn_ = bound(amountIn_, 0, amount);
         shares_ = bound(shares_, 0, profitableShares);
         balance_ = bound(balance_, 0, amount);
-        _updateMinProfitBps(0);
+        _updateMinProfitBps(1);
         deal(address(underlying), address(arbitrage), balance_);
         Arbitrage.SwapParams memory _params = _buy(amountIn_, shares_);
 
@@ -262,14 +276,14 @@ abstract contract ArbitrageForkTest is ArbitrageTestBase {
 
     function test_buyAndRedeem_revertsIfLossWouldUseExistingBalance() public {
         // given
-        _updateMinProfitBps(0);
+        _updateMinProfitBps(1);
         deal(address(underlying), address(arbitrage), amount);
         Arbitrage.SwapParams memory _params = _buy(profitableShares / 2);
         uint256 _pegged = IVaultAdmin(address(stakingVault)).previewRedeem(profitableShares / 2);
         uint256 _redeemed = IGatewayAdmin(gateway).previewRedeem(address(underlying), _pegged);
 
         // then
-        vm.expectRevert(abi.encodeWithSelector(Arbitrage.InsufficientProfit.selector, _redeemed, amount));
+        vm.expectRevert(abi.encodeWithSelector(Arbitrage.InsufficientProfit.selector, _redeemed, amount + _bps(1)));
         _execute(_params, 0);
     }
 
@@ -288,7 +302,7 @@ abstract contract ArbitrageForkTest is ArbitrageTestBase {
     //////////////////////////////////////////////////////////////*/
 
     function test_buyAndRedeem_revertsIfNotWhitelistedOnVault() public {
-        vm.prank(GOVERNOR);
+        vm.prank(_vaultOwner());
         IVaultAdmin(address(stakingVault)).updateInstantWithdrawWhitelist(address(arbitrage), false);
         Arbitrage.SwapParams memory _params = _buy(profitableShares);
 
@@ -297,7 +311,7 @@ abstract contract ArbitrageForkTest is ArbitrageTestBase {
     }
 
     function test_buyAndRedeem_revertsIfNotWhitelistedOnGateway() public {
-        vm.prank(GOVERNOR);
+        vm.prank(_gatewayOwner());
         IGatewayAdmin(gateway).removeFromInstantRedeemWhitelist(address(arbitrage));
         Arbitrage.SwapParams memory _params = _buy(profitableShares);
 
@@ -448,10 +462,10 @@ abstract contract ArbitrageForkTest is ArbitrageTestBase {
 
     function test_mintAndSell_doesNotNeedWhitelist() public {
         // given
-        vm.startPrank(GOVERNOR);
+        vm.prank(_vaultOwner());
         IVaultAdmin(address(stakingVault)).updateInstantWithdrawWhitelist(address(arbitrage), false);
+        vm.prank(_gatewayOwner());
         IGatewayAdmin(gateway).removeFromInstantRedeemWhitelist(address(arbitrage));
-        vm.stopPrank();
 
         // when
         uint256 _profit = _mintAndSell(_sell(_mintedShares(), amount * 2), 0);
@@ -493,12 +507,12 @@ abstract contract ArbitrageForkTest is ArbitrageTestBase {
 
     function test_mintAndSell_revertsIfLossWouldUseExistingBalance() public {
         // given
-        _updateMinProfitBps(0);
+        _updateMinProfitBps(1);
         deal(address(underlying), address(arbitrage), amount);
         Arbitrage.SwapParams memory _params = _sell(_mintedShares(), amount / 2);
 
         // then
-        vm.expectRevert(abi.encodeWithSelector(Arbitrage.InsufficientProfit.selector, amount / 2, amount));
+        vm.expectRevert(abi.encodeWithSelector(Arbitrage.InsufficientProfit.selector, amount / 2, amount + _bps(1)));
         _mintAndSell(_params, 0);
     }
 
@@ -544,7 +558,7 @@ abstract contract ArbitrageForkTest is ArbitrageTestBase {
         sold_ = bound(sold_, 0, 2 * _minted);
         amountOut_ = bound(amountOut_, 0, 2 * amount);
         balance_ = bound(balance_, 0, amount);
-        _updateMinProfitBps(0);
+        _updateMinProfitBps(1);
         deal(address(underlying), address(arbitrage), balance_);
         deal(address(stakingVault), address(arbitrage), _minted);
         Arbitrage.SwapParams memory _params = _sell(sold_, amountOut_);
@@ -565,25 +579,25 @@ abstract contract ArbitrageForkTest is ArbitrageTestBase {
     function test_constructor_revertsIfStakingVaultIsZero() public {
         // when / then
         vm.expectRevert(Arbitrage.AddressIsZero.selector);
-        new Arbitrage(IStakingVault(address(0)), MORPHO, beneficiary, keeper, owner, 0);
+        new Arbitrage(IStakingVault(address(0)), MORPHO, beneficiary, keeper, owner, MIN_PROFIT_BPS);
     }
 
     function test_constructor_revertsIfMorphoIsZero() public {
         // when / then
         vm.expectRevert(Arbitrage.AddressIsZero.selector);
-        new Arbitrage(stakingVault, IMorpho(address(0)), beneficiary, keeper, owner, 0);
+        new Arbitrage(stakingVault, IMorpho(address(0)), beneficiary, keeper, owner, MIN_PROFIT_BPS);
     }
 
     function test_constructor_revertsIfBeneficiaryIsZero() public {
         // when / then
         vm.expectRevert(Arbitrage.AddressIsZero.selector);
-        new Arbitrage(stakingVault, MORPHO, address(0), keeper, owner, 0);
+        new Arbitrage(stakingVault, MORPHO, address(0), keeper, owner, MIN_PROFIT_BPS);
     }
 
     function test_constructor_revertsIfKeeperIsZero() public {
         // when / then
         vm.expectRevert(Arbitrage.AddressIsZero.selector);
-        new Arbitrage(stakingVault, MORPHO, beneficiary, address(0), owner, 0);
+        new Arbitrage(stakingVault, MORPHO, beneficiary, address(0), owner, MIN_PROFIT_BPS);
     }
 
     function test_addKeeper_addsKeeper() public {
@@ -617,6 +631,18 @@ abstract contract ArbitrageForkTest is ArbitrageTestBase {
         arbitrage.removeKeeper(stranger);
     }
 
+    function test_constructor_revertsIfMinProfitBpsIsZero() public {
+        // when / then
+        vm.expectRevert(abi.encodeWithSelector(Arbitrage.InvalidBps.selector, 0));
+        new Arbitrage(stakingVault, MORPHO, beneficiary, keeper, owner, 0);
+    }
+
+    function test_updateMinProfitBps_revertsIfZero() public {
+        vm.prank(owner);
+        vm.expectRevert(abi.encodeWithSelector(Arbitrage.InvalidBps.selector, 0));
+        arbitrage.updateMinProfitBps(0);
+    }
+
     function test_updateMinProfitBps_revertsIfAboveMax() public {
         vm.prank(owner);
         vm.expectRevert(abi.encodeWithSelector(Arbitrage.InvalidBps.selector, 10_001));
@@ -638,7 +664,7 @@ abstract contract ArbitrageForkTest is ArbitrageTestBase {
             abi.encodeCall(Arbitrage.addKeeper, (stranger)),
             abi.encodeCall(Arbitrage.removeKeeper, (keeper)),
             abi.encodeCall(Arbitrage.updateBeneficiary, (stranger)),
-            abi.encodeCall(Arbitrage.updateMinProfitBps, (0)),
+            abi.encodeCall(Arbitrage.updateMinProfitBps, (1)),
             abi.encodeCall(Arbitrage.sweep, (underlying, stranger, 0))
         ];
         for (uint256 i; i < _calls.length; ++i) {

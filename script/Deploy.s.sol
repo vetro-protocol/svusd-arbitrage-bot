@@ -19,15 +19,12 @@ import {IStakingVault} from "../contracts/interfaces/IStakingVault.sol";
 contract Deploy is Script {
     IMorpho constant MORPHO = IMorpho(0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb);
 
-    error MinProfitBpsIsZero();
-
     function run() external returns (Arbitrage _arbitrage) {
         address _stakingVault = vm.envAddress("STAKING_VAULT");
         address _beneficiary = vm.envAddress("BENEFICIARY");
         address _keeper = vm.envAddress("KEEPER");
         address _owner = vm.envAddress("OWNER");
         uint256 _minProfitBps = vm.envOr("DEPLOY_MIN_PROFIT_BPS", uint256(30));
-        if (_minProfitBps == 0) revert MinProfitBpsIsZero();
 
         vm.broadcast();
         _arbitrage = new Arbitrage({

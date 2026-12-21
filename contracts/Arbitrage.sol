@@ -45,7 +45,7 @@ contract Arbitrage is IMorphoFlashLoanCallback, Ownable2Step, ReentrancyGuardTra
 
     /// @notice Receives the profit.
     address public beneficiary;
-    /// @notice Minimum profit of a trade, in bps of the flash loan.
+    /// @notice Minimum profit of a trade, in bps of the flash loan. Never 0.
     uint256 public minProfitBps;
 
     EnumerableSet.AddressSet private _keepers;
@@ -270,8 +270,10 @@ contract Arbitrage is IMorphoFlashLoanCallback, Ownable2Step, ReentrancyGuardTra
         beneficiary = newBeneficiary_;
     }
 
+    /// @dev Zero is rejected: a floor of 0 lets a stolen keeper key skip the cooldown for only the Gateway fee, or use
+    ///      the swap call to approve a token that is not protected (such as USDT) to itself, which we cannot revoke.
     function _updateMinProfitBps(uint256 newMinProfitBps_) private {
-        if (newMinProfitBps_ > MAX_BPS) revert InvalidBps(newMinProfitBps_);
+        if (newMinProfitBps_ == 0 || newMinProfitBps_ > MAX_BPS) revert InvalidBps(newMinProfitBps_);
         emit MinProfitBpsUpdated(minProfitBps, newMinProfitBps_);
         minProfitBps = newMinProfitBps_;
     }

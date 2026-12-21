@@ -26,14 +26,14 @@ tick, the bot quotes both directions:
 [`Arbitrage`](contracts/Arbitrage.sol) is generic: it works with any Vetro staking vault (for example
 svetBTC). Deploy one instance for each vault. It is immutable.
 
-- **Keeper:** can only trade. Each trade must make at least `minProfitBps`.
+- **Keeper:** can only trade. Each trade must make at least `minProfitBps`, which cannot be 0.
 - **Owner:** controls keepers, beneficiary, `minProfitBps` and `sweep`.
 - **Swaps** are calldata that the keeper supplies. They cannot target the vault, the pegged token, the
   underlying, the Gateway, Morpho or the contract itself.
 
 **Risk to know:** the contract can skip the vault cooldown. A stolen keeper key can use a hostile swap
 target to sell its own sVUSD to the contract, and so skip the cooldown too. It must pay at least
-`minProfitBps` each time, so keep `minProfitBps > 0`. To stop it, remove the keeper or the whitelist
+`minProfitBps` each time, which is why the contract rejects 0. To stop it, remove the keeper or the whitelist
 entries.
 
 ## Add a product
