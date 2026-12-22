@@ -78,6 +78,7 @@ describe("Jobs.execute", () => {
     expect(profitPlan.build).toHaveBeenCalledWith(3_980n, ARB); // 4_000 - 50 bps
     expect(arb.execute).toHaveBeenCalledWith(
       "mintAndSell",
+      SVUSD_PRODUCT.stakingVault,
       SVUSD_PRODUCT.underlying.address,
       1_000_000_000n,
       SWAP,
@@ -105,7 +106,7 @@ describe("Jobs.execute", () => {
     await jobs.execute([opp()], 30, 8_000_000n, 2_000);
 
     // then
-    expect(arb.execute.mock.lastCall?.[4]).toBe(10_000_000n);
+    expect(arb.execute.mock.lastCall?.[5]).toBe(10_000_000n);
   });
 
   it("does not trade when the tip takes the whole profit", async () => {
@@ -151,7 +152,7 @@ describe("Jobs.execute", () => {
     await jobs.execute([opp()], 30, 9_990_000n, 0);
 
     // then
-    expect(arb.execute.mock.lastCall?.[4]).toBe(9_990_000n);
+    expect(arb.execute.mock.lastCall?.[5]).toBe(9_990_000n);
   });
 
   it("tries the next candidate after a revert in simulation", async () => {

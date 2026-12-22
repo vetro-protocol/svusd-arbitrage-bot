@@ -12,12 +12,13 @@ import type {Direction} from "./types.js";
 
 const ARBITRAGE_ABI = parseAbi([
   "struct SwapParams { address target; address approveTarget; bytes swapCalldata; uint256 minAmountOut; }",
-  "function buyAndRedeem(address underlying, uint256 amount, SwapParams buy, uint256 minProfit, SwapParams profitSwap) returns (uint256 profit)",
-  "function mintAndSell(address underlying, uint256 amount, SwapParams sell, uint256 minProfit, SwapParams profitSwap) returns (uint256 profit)",
+  "function buyAndRedeem(address stakingVault, address underlying, uint256 amount, SwapParams buy, uint256 minProfit, SwapParams profitSwap) returns (uint256 profit)",
+  "function mintAndSell(address stakingVault, address underlying, uint256 amount, SwapParams sell, uint256 minProfit, SwapParams profitSwap) returns (uint256 profit)",
   "function isKeeper(address account) view returns (bool)",
   "function minProfitBps() view returns (uint256)",
   "function tipBps() view returns (uint256)",
-  "function stakingVault() view returns (address)",
+  "function isStakingVault(address stakingVault) view returns (bool)",
+  "function getStakingVaults() view returns (address[])",
 ]);
 
 /**
@@ -63,12 +64,22 @@ export class Arbitrage {
     });
   }
 
-  /** The staking vault the contract was deployed for (immutable). */
-  stakingVault(): Promise<Address> {
+  /** Whether the owner listed `stakingVault`: keepers can trade only listed vaults. */
+  isStakingVault(stakingVault: Address): Promise<boolean> {
     return this.publicClient.readContract({
       address: this.address,
       abi: ARBITRAGE_ABI,
-      functionName: "stakingVault",
+      functionName: "isStakingVault",
+      args: [stakingVault],
+    });
+  }
+
+  /** Every staking vault the owner listed. */
+  getStakingVaults(): Promise<readonly Address[]> {
+    return this.publicClient.readContract({
+      address: this.address,
+      abi: ARBITRAGE_ABI,
+      functionName: "getStakingVaults",
     });
   }
 
@@ -80,6 +91,7 @@ export class Arbitrage {
    */
   execute(
     direction: Direction,
+    stakingVault: Address,
     underlying: Address,
     amount: bigint,
     swap: Swap,
@@ -90,7 +102,7 @@ export class Arbitrage {
       address: this.address,
       abi: ARBITRAGE_ABI,
       functionName: direction,
-      args: [underlying, amount, swap, minProfit, profitSwap],
+      args: [stakingVault, underlying, amount, swap, minProfit, profitSwap],
       account: this.account,
     } as const;
 

@@ -92,12 +92,12 @@ describe("loadConfig bounded knobs", () => {
 });
 
 describe("loadConfig live-mode refinements", () => {
-  it("leaves the addresses unset until the contracts are deployed", () => {
-    expect(loadWith({PRIVATE_KEY: KEY}).arbitrageAddresses).toEqual({});
+  it("leaves the address unset until the contract is deployed", () => {
+    expect(loadWith({PRIVATE_KEY: KEY}).arbitrageAddress).toBeUndefined();
   });
 
   it("rejects TX_MODE=live without a private key", () => {
-    expect(() => loadWith({TX_MODE: "live", ARBITRAGE_ADDRESS_SVUSD: ARB})).toThrow();
+    expect(() => loadWith({TX_MODE: "live", ARBITRAGE_ADDRESS: ARB})).toThrow();
   });
 
   it("rejects TX_MODE=live without an address", () => {
@@ -106,35 +106,27 @@ describe("loadConfig live-mode refinements", () => {
 
   it("rejects TX_MODE=live with a zero-address override", () => {
     expect(() =>
-      loadWith({TX_MODE: "live", PRIVATE_KEY: KEY, ARBITRAGE_ADDRESS_SVUSD: zeroAddress}),
+      loadWith({TX_MODE: "live", PRIVATE_KEY: KEY, ARBITRAGE_ADDRESS: zeroAddress}),
     ).toThrow();
   });
 
-  it("rejects TX_MODE=live when the only address is for a product not in PRODUCTS", () => {
-    expect(() =>
-      loadWith({
-        TX_MODE: "live",
-        PRIVATE_KEY: KEY,
-        PRODUCTS: "svusd",
-        ARBITRAGE_ADDRESS_SVETBTC: ARB,
-      }),
-    ).toThrow("TX_MODE");
-  });
-
   it("rejects a malformed private key", () => {
-    expect(() => loadWith({PRIVATE_KEY: "0xnothex", ARBITRAGE_ADDRESS_SVUSD: ARB})).toThrow();
+    expect(() => loadWith({PRIVATE_KEY: "0xnothex", ARBITRAGE_ADDRESS: ARB})).toThrow();
   });
 
-  it("lets ARBITRAGE_ADDRESS_<ID> override the constants default, per product", () => {
-    const c = loadWith({TX_MODE: "live", PRIVATE_KEY: KEY, ARBITRAGE_ADDRESS_SVETBTC: ARB});
+  it("lets ARBITRAGE_ADDRESS override the constants default", () => {
+    const c = loadWith({TX_MODE: "live", PRIVATE_KEY: KEY, ARBITRAGE_ADDRESS: ARB});
     expect(c.txMode).toBe("live");
     expect(c.privateKey).toBe(KEY);
-    expect(c.arbitrageAddresses).toEqual({svetbtc: ARB});
+    expect(c.arbitrageAddress).toBe(ARB);
   });
 
-  it("refuses the legacy single ARBITRAGE_ADDRESS", () => {
-    expect(() => loadWith({ARBITRAGE_ADDRESS: ARB})).toThrow("ARBITRAGE_ADDRESS_SVUSD");
-  });
+  it.each(["ARBITRAGE_ADDRESS_SVUSD", "ARBITRAGE_ADDRESS_SVETBTC"])(
+    "refuses the legacy per-product %s",
+    (key) => {
+      expect(() => loadWith({[key]: ARB})).toThrow(`${key}: no longer read`);
+    },
+  );
 });
 
 describe("loadConfig PRODUCTS", () => {
@@ -144,11 +136,6 @@ describe("loadConfig PRODUCTS", () => {
 
   it("keeps the given order, trims, lowercases and drops duplicates", () => {
     expect(loadWith({PRODUCTS: " svetBTC ,svusd,svusd"}).products).toEqual(["svetbtc", "svusd"]);
-  });
-
-  it("drops the addresses of products it does not run", () => {
-    const c = loadWith({PRODUCTS: "svetbtc", ARBITRAGE_ADDRESS_SVUSD: ARB});
-    expect(c.arbitrageAddresses).toEqual({});
   });
 
   it.each(["svbtc", ",", "svusd,nope"])("rejects PRODUCTS=%s", (v) => {

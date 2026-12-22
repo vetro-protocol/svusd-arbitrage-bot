@@ -1,6 +1,6 @@
 import {zeroAddress} from "viem";
 import {z} from "zod";
-import {ARBITRAGE_ADDRESSES as DEFAULT_ARBITRAGE_ADDRESSES} from "./constants.js";
+import {ARBITRAGE_ADDRESS as DEFAULT_ARBITRAGE_ADDRESS} from "./constants.js";
 import {PRODUCT_IDS, type ProductId} from "./products.js";
 
 export interface Config {
@@ -16,10 +16,10 @@ export interface Config {
   /** Products the bot runs, in tick order (`PRODUCTS`, default all). */
   products: ProductId[];
   /**
-   * Deployed contract of each product: `ARBITRAGE_ADDRESS_<ID>` override, else the constants default.
-   * A product without one runs monitor-only.
+   * The deployed contract, shared by every product: `ARBITRAGE_ADDRESS` override, else the constants
+   * default. Without one, every product runs monitor-only.
    */
-  arbitrageAddresses: Partial<Record<ProductId, string>>;
+  arbitrageAddress?: string;
   /** Discount of the quoted output AND of the quoted profit, in bps. The profit floor is the tighter one. */
   slippageBps: number;
 
@@ -80,15 +80,15 @@ const intEnv = (def: number) =>
 const bpsEnv = (def: number, max = 10_000) =>
   z.preprocess(emptyToUndefined, z.coerce.number().int().min(0).max(max).default(def));
 
-/** A product's contract: env override, else the committed constants default. Empty or the zero
- *  address (not yet deployed) resolves to unset, so that product runs monitor-only, and live mode
- *  with no contract at all is rejected below rather than pointing the bot at a dead address. */
-function resolveArbitrageAddress(id: ProductId, override: string | undefined): string | undefined {
-  const addr = override ?? DEFAULT_ARBITRAGE_ADDRESSES[id];
+/** The contract: env override, else the committed constants default. Empty or the zero address
+ *  (not yet deployed) resolves to unset, so the bot runs monitor-only, and live mode with no
+ *  contract is rejected below rather than pointing the bot at a dead address. */
+function resolveArbitrageAddress(override: string | undefined): string | undefined {
+  const addr = override ?? DEFAULT_ARBITRAGE_ADDRESS;
   return addr && addr !== zeroAddress ? addr : undefined;
 }
 
-const addressEnvKey = (id: ProductId) => `ARBITRAGE_ADDRESS_${id.toUpperCase()}`;
+const legacyAddressEnvKey = (id: ProductId) => `ARBITRAGE_ADDRESS_${id.toUpperCase()}`;
 
 const optionalString = z.preprocess(emptyToUndefined, z.string().trim().optional());
 
@@ -113,18 +113,6 @@ const productsEnv = z.preprocess(
     ),
 );
 
-type AddressEnv = Partial<Record<`ARBITRAGE_ADDRESS_${Uppercase<ProductId>}`, string>>;
-
-function resolveArbitrageAddresses(env: AddressEnv, ids: ProductId[]) {
-  const out: Partial<Record<ProductId, string>> = {};
-  for (const id of ids) {
-    const key = `ARBITRAGE_ADDRESS_${id.toUpperCase() as Uppercase<ProductId>}` as const;
-    const addr = resolveArbitrageAddress(id, env[key]);
-    if (addr) out[id] = addr;
-  }
-  return out;
-}
-
 const EnvSchema = z
   .object({
     ETHEREUM_RPC_URL: z.string().min(1, "required"),
@@ -132,12 +120,17 @@ const EnvSchema = z
       emptyToUndefined,
       z.string().trim().regex(PRIVATE_KEY_HEX, "must be a 32-byte hex key").optional(),
     ),
-    // Legacy single-product override: refused, so a stale sVUSD address can't be applied to the wrong product.
-    ARBITRAGE_ADDRESS: optionalString.refine((v) => v === undefined, {
-      message: `no longer read: set ${PRODUCT_IDS.map(addressEnvKey).join(" / ")} instead`,
-    }),
-    ARBITRAGE_ADDRESS_SVUSD: optionalString,
-    ARBITRAGE_ADDRESS_SVETBTC: optionalString,
+    ARBITRAGE_ADDRESS: optionalString,
+    // Legacy per-product overrides: refused, so a stale single-vault contract can't linger in the env.
+    ...Object.fromEntries(
+      PRODUCT_IDS.map((id) => [
+        legacyAddressEnvKey(id),
+        optionalString.refine((v) => v === undefined, {
+          message:
+            "no longer read: one contract serves every product, set ARBITRAGE_ADDRESS instead",
+        }),
+      ]),
+    ),
     PRODUCTS: productsEnv,
     MIN_PROFIT_BPS: bpsEnv(0),
     TIP_BPS: bpsEnv(2000),
@@ -166,12 +159,11 @@ const EnvSchema = z
   .refine(
     (env) =>
       env.TX_MODE !== "live" ||
-      (Boolean(env.PRIVATE_KEY) &&
-        Object.keys(resolveArbitrageAddresses(env, env.PRODUCTS)).length > 0),
+      (Boolean(env.PRIVATE_KEY) && resolveArbitrageAddress(env.ARBITRAGE_ADDRESS) !== undefined),
     {
       message:
-        "TX_MODE=live requires PRIVATE_KEY and a contract address for at least one product in PRODUCTS " +
-        "(set ARBITRAGE_ADDRESS_<PRODUCT> or update src/constants.ts after deploying)",
+        "TX_MODE=live requires PRIVATE_KEY and a contract address " +
+        "(set ARBITRAGE_ADDRESS or update src/constants.ts after deploying)",
       path: ["TX_MODE"],
     },
   );
@@ -192,7 +184,7 @@ export function loadConfig(): Config {
     paused: env.PAUSED,
     privateKey: env.PRIVATE_KEY,
     products: env.PRODUCTS,
-    arbitrageAddresses: resolveArbitrageAddresses(env, env.PRODUCTS),
+    arbitrageAddress: resolveArbitrageAddress(env.ARBITRAGE_ADDRESS),
     slippageBps: env.SLIPPAGE_BPS,
     minProfitBps: env.MIN_PROFIT_BPS,
     tipBps: env.TIP_BPS,

@@ -17,7 +17,7 @@ export function makeConfig(over: Partial<Config> = {}): Config {
     paused: false,
     privateKey: undefined,
     products: [...PRODUCT_IDS],
-    arbitrageAddresses: {},
+    arbitrageAddress: undefined,
     slippageBps: 50,
     minProfitBps: 0,
     tipBps: 0,

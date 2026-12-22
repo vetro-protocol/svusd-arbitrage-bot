@@ -64,7 +64,7 @@ async function main() {
   const gasCapped = new Executor(makeConfig({maxGasPriceGwei: 0}), publicClient, keeper);
   check("gas cap blocks broadcast", (await gasCapped.run(gatePlan)).status === "skipped-gas-cap");
 
-  const cfg = makeConfig({arbitrageAddresses: {[product.id]: arbAddress}});
+  const cfg = makeConfig({arbitrageAddress: arbAddress});
   const router = new SwapRouter(new CurveQuoter(publicClient), [], cfg.slippageBps);
   const vault = new StakingVault(product.stakingVault, publicClient);
   const gateway = new Gateway(product.gateway, publicClient);

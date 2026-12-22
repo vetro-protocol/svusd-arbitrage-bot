@@ -9,6 +9,8 @@ import type {Swap} from "../../src/swapBuilder.js";
 import {DIRECTIONS} from "../../src/types.js";
 import {ARB, KEEPER, RECEIVER} from "./helpers.js";
 
+const VAULT = "0x476310E34D2810f7d79C43A74E4D79405bd7a925";
+
 const SWAP: Swap = {
   target: RECEIVER,
   approveTarget: RECEIVER,
@@ -65,11 +67,19 @@ describe("Arbitrage reads", () => {
     );
   });
 
-  it("stakingVault passes through", async () => {
-    const {arb, readContract} = arbWith({readValue: RECEIVER});
-    expect(await arb.stakingVault()).toBe(RECEIVER);
+  it("isStakingVault forwards its arg", async () => {
+    const {arb, readContract} = arbWith({readValue: true});
+    expect(await arb.isStakingVault(VAULT)).toBe(true);
     expect(readContract).toHaveBeenCalledWith(
-      expect.objectContaining({functionName: "stakingVault"}),
+      expect.objectContaining({functionName: "isStakingVault", args: [VAULT]}),
+    );
+  });
+
+  it("getStakingVaults passes through", async () => {
+    const {arb, readContract} = arbWith({readValue: [VAULT]});
+    expect(await arb.getStakingVaults()).toEqual([VAULT]);
+    expect(readContract).toHaveBeenCalledWith(
+      expect.objectContaining({functionName: "getStakingVaults"}),
     );
   });
 });
@@ -77,11 +87,11 @@ describe("Arbitrage reads", () => {
 describe("Arbitrage writes", () => {
   it.each(DIRECTIONS)("execute(%s).simulate calls that contract function", async (direction) => {
     const {arb, simulateContract} = arbWith();
-    await arb.execute(direction, RECEIVER, 1_000n, SWAP, 5n, PROFIT_SWAP).simulate(FEES);
+    await arb.execute(direction, VAULT, RECEIVER, 1_000n, SWAP, 5n, PROFIT_SWAP).simulate(FEES);
     expect(simulateContract).toHaveBeenCalledWith(
       expect.objectContaining({
         functionName: direction,
-        args: [RECEIVER, 1_000n, SWAP, 5n, PROFIT_SWAP],
+        args: [VAULT, RECEIVER, 1_000n, SWAP, 5n, PROFIT_SWAP],
         account: {address: KEEPER},
       }),
     );
@@ -93,7 +103,7 @@ describe("Arbitrage writes", () => {
       simulateReturn: {request: {tag: "built"}},
     });
     expect(
-      await arb.execute("buyAndRedeem", RECEIVER, 1_000n, SWAP, 5n, PROFIT_SWAP).send(FEES),
+      await arb.execute("buyAndRedeem", VAULT, RECEIVER, 1_000n, SWAP, 5n, PROFIT_SWAP).send(FEES),
     ).toBe("0xhash");
     expect(writeContract).toHaveBeenCalledWith({tag: "built"});
   });
@@ -101,7 +111,7 @@ describe("Arbitrage writes", () => {
   it("send refuses without a wallet client (read-only mode)", async () => {
     const {arb} = arbWith({hasWallet: false});
     await expect(
-      arb.execute("buyAndRedeem", RECEIVER, 1_000n, SWAP, 5n, PROFIT_SWAP).send(FEES),
+      arb.execute("buyAndRedeem", VAULT, RECEIVER, 1_000n, SWAP, 5n, PROFIT_SWAP).send(FEES),
     ).rejects.toThrow("no wallet client");
   });
 
@@ -111,7 +121,7 @@ describe("Arbitrage writes", () => {
       gasEstimate: 100_000n,
       simulateReturn: {request: {tag: "built"}},
     });
-    const plan = arb.execute("buyAndRedeem", RECEIVER, 1_000n, SWAP, 5n, PROFIT_SWAP);
+    const plan = arb.execute("buyAndRedeem", VAULT, RECEIVER, 1_000n, SWAP, 5n, PROFIT_SWAP);
     await plan.simulate(FEES);
     await plan.send(FEES);
 
@@ -130,7 +140,9 @@ describe("Arbitrage writes", () => {
 
   it("omits the gas limit and fees in read-only mode rather than estimating", async () => {
     const {arb, simulateContract, estimateContractGas} = arbWith({hasWallet: false});
-    await arb.execute("buyAndRedeem", RECEIVER, 1_000n, SWAP, 5n, PROFIT_SWAP).simulate(FEES);
+    await arb
+      .execute("buyAndRedeem", VAULT, RECEIVER, 1_000n, SWAP, 5n, PROFIT_SWAP)
+      .simulate(FEES);
     expect(estimateContractGas).not.toHaveBeenCalled();
     const [call] = simulateContract.mock.calls[0];
     expect(call).not.toHaveProperty("gas");

@@ -21,7 +21,7 @@ import {
 import {privateKeyToAccount} from "viem/accounts";
 import {mainnet} from "viem/chains";
 import type {Config} from "../src/config.js";
-import {SVUSD_PRODUCT as product} from "../src/products.js";
+import {PRODUCTS, SVUSD_PRODUCT as product} from "../src/products.js";
 
 export {product};
 
@@ -120,7 +120,7 @@ export function makeConfig(over: Partial<Config>): Config {
     paused: false,
     privateKey: KEEPER_KEY,
     products: [product.id],
-    arbitrageAddresses: {},
+    arbitrageAddress: undefined,
     slippageBps: 50,
     minProfitBps: 0,
     tipBps: Number(TIP_BPS),
@@ -143,8 +143,9 @@ export async function deploy(): Promise<Address> {
   const hash = await ownerWallet.deployContract({
     abi: artifact.abi as Abi,
     bytecode: artifact.bytecode.object as `0x${string}`,
+    // Every product's vault, as in production: one contract serves them all.
     args: [
-      product.stakingVault,
+      PRODUCTS.map((p) => p.stakingVault),
       MORPHO,
       product.weth,
       BENEFICIARY,
