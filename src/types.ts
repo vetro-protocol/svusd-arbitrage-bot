@@ -23,4 +23,6 @@ export interface Opportunity {
   profitable: boolean;
   /** The winning venue, to build the exact swap. */
   plan: SwapPlan;
+  /** True for a size found by zooming in on the best probe, not a fixed probe size. */
+  refined?: boolean;
 }

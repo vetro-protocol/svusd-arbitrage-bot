@@ -24,7 +24,7 @@ import {SwapRouter} from "./router.js";
 import {Health, startHealthServer} from "./server.js";
 import {StakingVault} from "./stakingVault.js";
 import {privateSendTransport} from "./transport.js";
-import type {Opportunity} from "./types.js";
+import {DIRECTIONS, type Opportunity} from "./types.js";
 
 const product = SVUSD_PRODUCT;
 const ONE_SHARE = 10n ** 18n;
@@ -47,13 +47,17 @@ function banner(mode: string, cfg: ReturnType<typeof loadConfig>, floor: string)
   console.log(
     `  Probe sizes: ${product.probeAmounts.map(units).join(", ")} ${product.underlying.symbol}`,
   );
+  console.log(
+    `  Max size:    ${units(product.maxSize)} ${product.underlying.symbol} (zoom on best)`,
+  );
   console.log("──────────────────────────────────────────────────────────────");
 }
 
 function fmt(o: Opportunity): string {
   const flag = o.profitable ? "✅ PROFITABLE" : "  below-gate ";
+  const tag = o.refined ? " (refined)" : "";
   return (
-    `${flag} ${o.direction.padEnd(12)} ${units(o.amountIn)}→${units(o.amountOut)} ${product.underlying.symbol} ` +
+    `${flag} ${o.direction.padEnd(12)}${tag} ${units(o.amountIn)}→${units(o.amountOut)} ${product.underlying.symbol} ` +
     `| profit ${units(o.grossProfit)} gross (${o.grossSpreadBps.toFixed(1)} bps) ` +
     `→ ${units(o.netProfit)} after gas`
   );
@@ -156,7 +160,9 @@ async function main() {
       const minProfitBps = arb ? Number(await arb.minProfitBps()) : cfg.minProfitBps;
       const opps = await monitor.scan(minProfitBps, gasCost);
       if (!opps.length) console.log("  no quotable opportunities this tick");
-      for (const o of opps) console.log(`  ${fmt(o)}`);
+      // Every probe, plus only the best refined size of each direction (opps is best first).
+      const bestRefined = DIRECTIONS.map((d) => opps.find((o) => o.refined && o.direction === d));
+      for (const o of opps) if (!o.refined || bestRefined.includes(o)) console.log(`  ${fmt(o)}`);
 
       await jobs?.execute(opps, minProfitBps, gasCost);
     } catch (e) {

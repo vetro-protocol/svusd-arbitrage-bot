@@ -5,7 +5,10 @@ import type {Executor, TxPlan} from "./executor.js";
 import type {Monitor} from "./monitor.js";
 import type {Product} from "./products.js";
 import {errorText} from "./redact.js";
-import type {Opportunity} from "./types.js";
+import type {Direction, Opportunity} from "./types.js";
+
+/** Most sizes tried per direction and tick before giving up until the next tick. */
+const MAX_ATTEMPTS_PER_DIRECTION = 3;
 
 /** The keeper job. Stateless: it acts on this tick's quotes, and the executor owns the safety gates. */
 export class Jobs {
@@ -17,9 +20,24 @@ export class Jobs {
     private monitor: Monitor,
   ) {}
 
-  /** Execute at most one opportunity per tick: the best one that does not fail before broadcast. */
+  /**
+   * Execute at most one opportunity per tick: the best one that does not fail before broadcast.
+   * Tries at most MAX_ATTEMPTS_PER_DIRECTION sizes per direction: the size search leaves many
+   * near-identical sizes, and each attempt pays for fresh quotes and an aggregator swap build.
+   *
+   * After a revert in simulation, a direction only retries sizes at most half the one that failed:
+   * a size past an on-chain limit the quotes do not see fails the same way at every size near it.
+   */
   async execute(opps: Opportunity[], minProfitBps: number, gasCost: bigint): Promise<void> {
+    const attempts = new Map<Direction, number>();
+    const maxSize = new Map<Direction, bigint>();
     for (const candidate of opps.filter((o) => o.profitable)) {
+      const {direction, amountIn} = candidate;
+      const tried = attempts.get(direction) ?? 0;
+      if (tried >= MAX_ATTEMPTS_PER_DIRECTION) continue;
+      if (amountIn > (maxSize.get(direction) ?? amountIn)) continue;
+      attempts.set(direction, tried + 1);
+
       const plan = await this.prepare(candidate, minProfitBps, gasCost).catch((e) => {
         console.warn(`  could not prepare ${candidate.direction}: ${errorText(e)}`);
         return null;
@@ -29,6 +47,7 @@ export class Jobs {
       const {status, hash} = await this.executor.run(plan);
       const failedBeforeBroadcast = status === "revert" && !hash;
       if (!failedBeforeBroadcast) return;
+      maxSize.set(direction, amountIn / 2n);
     }
   }
 

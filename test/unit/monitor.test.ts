@@ -201,12 +201,81 @@ describe("Monitor.scan", () => {
       if (amountIn === 2n) return null;
       if (amountIn === 3n) throw new Error("quote failed");
       const netProfit = direction === "mintAndSell" ? 5n : 4n;
-      return {direction, amountIn, netProfit} as Opportunity;
+      return {direction, amountIn, netProfit, grossProfit: 0n} as Opportunity;
     });
     const out = await monitor.scan(30, 0n);
     expect(out.map((o) => [o.direction, o.amountIn])).toEqual([
       ["mintAndSell", 1n],
       ["buyAndRedeem", 1n],
     ]);
+  });
+});
+
+describe("Monitor.scan refinement", () => {
+  // A concave toy curve peaking at 35k USDC with $87.5 of gross profit, as on 5 Dec.
+  const PEAK = 35_000n * USDC;
+  const PEAK_PROFIT = 87_500_000n;
+  const toy = (x: bigint) => x / 200n - (x * x) / 14_000_000_000_000n;
+
+  function scanWith(profit: (x: bigint) => bigint, product: Product = SVUSD_PRODUCT) {
+    const {monitor} = monitorWith({product});
+    const evaluate = vi
+      .spyOn(monitor, "evaluate")
+      .mockImplementation(async (direction, amountIn) => {
+        // Only buyAndRedeem is in profit, as when the staked token trades below its value.
+        const grossProfit = direction === "buyAndRedeem" ? profit(amountIn) : -amountIn / 100n;
+        return {direction, amountIn, grossProfit, netProfit: grossProfit} as Opportunity;
+      });
+    return {opps: monitor.scan(30, 0n), evaluate};
+  }
+
+  it("zooms in on the peak between the probes", async () => {
+    const {opps, evaluate} = scanWith(toy);
+    const [best] = await opps;
+    expect(best.refined).toBe(true);
+    expect(best.grossProfit * 1_000n).toBeGreaterThanOrEqual(PEAK_PROFIT * 999n);
+    const off = best.amountIn > PEAK ? best.amountIn - PEAK : PEAK - best.amountIn;
+    expect(off * 100n).toBeLessThan(PEAK);
+    // 16 probes plus at most 3 rounds of 4, only in the profitable direction
+    expect(evaluate.mock.calls.length).toBeLessThanOrEqual(16 + 12);
+  });
+
+  it("doubles past the top probe while profit still grows", async () => {
+    const product = {...SVUSD_PRODUCT, probeAmounts: [1_000n, 2_000n, 5_000n].map((x) => x * USDC)};
+    const [best] = await scanWith(toy, product).opps;
+    expect(best.grossProfit * 100n).toBeGreaterThanOrEqual(PEAK_PROFIT * 99n);
+  });
+
+  it("never quotes above maxSize", async () => {
+    const product = {...SVUSD_PRODUCT, maxSize: 300_000n * USDC};
+    const {opps, evaluate} = scanWith((x) => x / 1_000n, product);
+    const [best] = await opps;
+    expect(best.amountIn).toBe(product.maxSize);
+    const sizes = evaluate.mock.calls.map(([, amountIn]) => amountIn);
+    expect(sizes.every((s) => s <= product.maxSize)).toBe(true);
+  });
+
+  it("does not refine when no probe pays for its gas", async () => {
+    const {monitor} = monitorWith();
+    const evaluate = vi
+      .spyOn(monitor, "evaluate")
+      .mockImplementation(async (direction, amountIn) => {
+        // A few cents of gross profit at every size, against a $5 gas cost.
+        return {
+          direction,
+          amountIn,
+          grossProfit: 10_000n,
+          netProfit: 10_000n - 5n * USDC,
+        } as Opportunity;
+      });
+    const opps = await monitor.scan(30, 5n * USDC);
+    expect(opps.some((o) => o.refined)).toBe(false);
+    expect(evaluate).toHaveBeenCalledTimes(2 * SVUSD_PRODUCT.probeAmounts.length);
+  });
+
+  it("does not refine when no size makes a gross profit", async () => {
+    const {opps, evaluate} = scanWith((x) => -x / 100n);
+    expect((await opps).some((o) => o.refined)).toBe(false);
+    expect(evaluate).toHaveBeenCalledTimes(2 * SVUSD_PRODUCT.probeAmounts.length);
   });
 });

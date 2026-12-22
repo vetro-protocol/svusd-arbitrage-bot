@@ -31,8 +31,13 @@ export interface Product {
   buyHops: CurveHop[];
   /** Chainlink price of ETH in the underlying's unit of account (8 decimals), to price gas. */
   ethPriceFeed: Address;
-  /** Flash loan sizes that the bot simulates each poll (underlying base units). */
+  /**
+   * Flash loan sizes that the bot simulates each poll (underlying base units): a coarse, geometric
+   * ladder that brackets the most profitable size, which the monitor then zooms in on.
+   */
   probeAmounts: bigint[];
+  /** Largest flash loan the search may try (underlying base units). */
+  maxSize: bigint;
 }
 
 const USDC = {
@@ -82,5 +87,8 @@ export const SVUSD_PRODUCT: Product = {
     },
   ],
   ethPriceFeed: "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419", // ETH/USD
-  probeAmounts: ["1000", "3000", "5000", "10000", "25000"].map((x) => parseUnits(x, USDC.decimals)),
+  probeAmounts: ["1000", "2500", "5000", "10000", "25000", "50000", "100000", "250000"].map((x) =>
+    parseUnits(x, USDC.decimals),
+  ),
+  maxSize: parseUnits("1000000", USDC.decimals),
 };

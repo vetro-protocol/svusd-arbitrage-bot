@@ -119,11 +119,42 @@ describe("Jobs.execute", () => {
     executor.run.mockResolvedValueOnce({status: "revert"});
 
     // when
-    await jobs.execute([opp({amountIn: 1n}), opp({amountIn: 2n})], 30, 0n);
+    await jobs.execute([opp({amountIn: 2n}), opp({amountIn: 1n})], 30, 0n);
 
     // then
-    expect(monitor.evaluate.mock.calls.map((c) => c[1])).toEqual([1n, 2n]);
+    expect(monitor.evaluate.mock.calls.map((c) => c[1])).toEqual([2n, 1n]);
     expect(executor.run).toHaveBeenCalledTimes(2);
+  });
+
+  it("tries at most 3 sizes per direction", async () => {
+    // given
+    const {jobs, executor, monitor} = harness();
+    executor.run.mockResolvedValue({status: "revert"});
+    const buys = [40n, 19n, 9n, 4n, 2n].map((amountIn) => opp({amountIn}));
+    const sell = opp({direction: "mintAndSell", amountIn: 6n});
+
+    // when
+    await jobs.execute([...buys, sell], 30, 0n);
+
+    // then
+    expect(monitor.evaluate.mock.calls.map((c) => c[1])).toEqual([40n, 19n, 9n, 6n]);
+  });
+
+  it("after a revert, only retries sizes at most half the one that failed", async () => {
+    // given: the refined sizes cluster around the peak
+    const {jobs, executor, monitor} = harness();
+    executor.run.mockResolvedValueOnce({status: "revert"});
+    const sizes = [35_000n, 34_000n, 30_000n, 10_000n];
+
+    // when
+    await jobs.execute(
+      sizes.map((amountIn) => opp({amountIn})),
+      30,
+      0n,
+    );
+
+    // then
+    expect(monitor.evaluate.mock.calls.map((c) => c[1])).toEqual([35_000n, 10_000n]);
   });
 
   it("tries the other direction when one is not whitelisted", async () => {

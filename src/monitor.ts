@@ -129,22 +129,121 @@ export class Monitor {
     return plan && {plan, amountOut: plan.amountOut};
   }
 
-  /** Evaluate every probe size in both directions. Highest net profit first. */
+  /**
+   * Evaluate every probe size in both directions, then zoom in on the most profitable size of each
+   * direction where some probe pays for its gas. Highest net profit first.
+   */
   async scan(minProfitBps: number, gasCost: bigint): Promise<Opportunity[]> {
-    const probes = DIRECTIONS.flatMap((direction) =>
-      this.product.probeAmounts.map((amountIn) => ({direction, amountIn})),
-    );
-    const results = await Promise.all(
-      probes.map(({direction, amountIn}) =>
-        this.evaluate(direction, amountIn, minProfitBps, gasCost).catch((e) => {
-          const size = formatUnits(amountIn, this.product.underlying.decimals);
-          console.warn(`  probe ${direction} ${size}: quote failed: ${errorText(e)}`);
-          return null;
-        }),
+    const evalAt: Evaluator = (direction, amountIn) =>
+      this.evaluate(direction, amountIn, minProfitBps, gasCost).catch((e) => {
+        const size = formatUnits(amountIn, this.product.underlying.decimals);
+        console.warn(`  probe ${direction} ${size}: quote failed: ${errorText(e)}`);
+        return null;
+      });
+
+    const ladders = await Promise.all(
+      DIRECTIONS.map((direction) =>
+        Promise.all(
+          this.product.probeAmounts.map(async (amountIn) => ({
+            amountIn,
+            opp: await evalAt(direction, amountIn),
+          })),
+        ),
       ),
     );
-    return results
+    const refined = await Promise.all(
+      DIRECTIONS.map((direction, d) => this.refine(direction, ladders[d], evalAt)),
+    );
+    return [...ladders.flat().map((p) => p.opp), ...refined.flat()]
       .filter((o): o is Opportunity => o !== null)
       .sort((a, b) => Number(b.netProfit - a.netProfit));
   }
+
+  /**
+   * Profit rises with size, peaks, then falls as price impact grows. Bracket the peak by the
+   * neighbours of the best probe (doubling past the top probe while profit still grows, up to
+   * `maxSize`), then zoom in: each round quotes `ZOOM_POINTS` evenly spaced sizes in the bracket in
+   * parallel, and the new bracket is the neighbours of the best size seen so far. Every quote goes
+   * through the full router, aggregators included. Returns the opportunities it evaluated.
+   *
+   * Skipped unless some probe pays for its gas: a spread of a few cents would otherwise spend a
+   * dozen aggregator quotes every tick on a trade that can never clear.
+   */
+  private async refine(
+    direction: Direction,
+    probes: Point[],
+    evalAt: Evaluator,
+  ): Promise<Opportunity[]> {
+    if (!probes.some((p) => p.opp && p.opp.netProfit > 0n)) return [];
+    const points = [...probes];
+    const found: Opportunity[] = [];
+    const quote = async (amountIn: bigint) => {
+      const opp = await evalAt(direction, amountIn);
+      points.push({amountIn, opp});
+      if (opp) found.push({...opp, refined: true});
+    };
+
+    let bracket = peakBracket(points);
+    if (!bracket) return [];
+
+    // The best size is the largest one tried: profit may still grow above it.
+    while (bracket.above === undefined && bracket.best < this.product.maxSize) {
+      const next = bracket.best * 2n;
+      await quote(next < this.product.maxSize ? next : this.product.maxSize);
+      bracket = peakBracket(points) as Bracket;
+    }
+
+    for (let round = 0; round < ZOOM_ROUNDS; round++) {
+      const {best, below, above = best} = bracket;
+      const width = above - below;
+      // Done once the bracket is within MIN_ZOOM_WIDTH_BPS of the best size.
+      if (width * 10_000n <= best * MIN_ZOOM_WIDTH_BPS) break;
+      const step = width / BigInt(ZOOM_POINTS + 1);
+      const sizes = Array.from({length: ZOOM_POINTS}, (_, k) => below + step * BigInt(k + 1));
+      await Promise.all(
+        sizes.filter((s) => s > 0n && !points.some((p) => p.amountIn === s)).map(quote),
+      );
+      bracket = peakBracket(points) as Bracket;
+    }
+    return found;
+  }
+}
+
+/** One quoted size; `opp` is null when no venue quoted it. */
+interface Point {
+  amountIn: bigint;
+  opp: Opportunity | null;
+}
+
+type Evaluator = (direction: Direction, amountIn: bigint) => Promise<Opportunity | null>;
+
+/** The best size so far and its neighbours: the peak lies between `below` and `above`. */
+interface Bracket {
+  best: bigint;
+  below: bigint;
+  /** Undefined when the best size is the largest one quoted. */
+  above?: bigint;
+}
+
+/** Quotes per zoom round, sent in parallel. Each round shrinks the bracket to 2/(ZOOM_POINTS+1). */
+const ZOOM_POINTS = 4;
+/** Three rounds of four narrow the bracket to ~6% of its width: 12 extra quotes, 3 waits. */
+const ZOOM_ROUNDS = 3;
+/** Stop zooming once the bracket is this narrow, in bps of the best size. */
+const MIN_ZOOM_WIDTH_BPS = 10n;
+
+/** Bracket the size with the highest gross profit, or null when no size makes a gross profit. */
+function peakBracket(points: Point[]): Bracket | null {
+  let best: Opportunity | null = null;
+  for (const {opp} of points) if (opp && (!best || opp.grossProfit > best.grossProfit)) best = opp;
+  if (!best || best.grossProfit <= 0n) return null;
+  const size = best.amountIn;
+  const sizes = points.map((p) => p.amountIn);
+  const below = sizes.filter((s) => s < size);
+  const above = sizes.filter((s) => s > size);
+  return {
+    best: size,
+    below: below.length ? below.reduce((a, b) => (b > a ? b : a)) : 0n,
+    above: above.length ? above.reduce((a, b) => (b < a ? b : a)) : undefined,
+  };
 }
