@@ -1,5 +1,4 @@
 import {type Address, zeroAddress} from "viem";
-import type {ProductId} from "./products.js";
 
 /** Ethereum mainnet; the bot is mainnet-only, but the aggregator APIs are chain-scoped. */
 export const CHAIN_ID = 1;
@@ -8,13 +7,10 @@ export const CHAIN_ID = 1;
 export const CURVE_ROUTER: Address = "0x16C6521Dff6baB339122a0FE25a9116693265353";
 
 /**
- * The deployed Arbitrage contract of each product (one per staking vault); zero until it is deployed.
- * Runtime `ARBITRAGE_ADDRESS_<ID>` (e.g. `ARBITRAGE_ADDRESS_SVETBTC`) overrides it.
+ * The deployed Arbitrage contract, shared by every product (its owner lists the staking vaults it may
+ * trade); zero until it is deployed. Runtime `ARBITRAGE_ADDRESS` overrides it.
  */
-export const ARBITRAGE_ADDRESSES: Record<ProductId, Address> = {
-  svusd: zeroAddress,
-  svetbtc: zeroAddress,
-};
+export const ARBITRAGE_ADDRESS: Address = zeroAddress;
 
 /**
  * Flashbots Protect RPC (fast mode: shared with every registered builder). Every live broadcast goes

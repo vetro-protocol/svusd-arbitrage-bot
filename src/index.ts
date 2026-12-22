@@ -6,9 +6,7 @@ import {
   createWalletClient,
   formatUnits,
   http,
-  isAddressEqual,
   type PublicClient,
-  type WalletClient,
 } from "viem";
 import {privateKeyToAccount} from "viem/accounts";
 import {mainnet} from "viem/chains";
@@ -50,15 +48,16 @@ function buildAggregators(cfg: Config): AggregatorAdapter[] {
 }
 
 /**
- * One product's readers, monitor and, when its contract is configured, the contract and keeper job.
- * The executor is shared: every product signs from the same keeper EOA.
+ * One product's readers, monitor and, when the contract is configured, the contract and keeper job.
+ * The contract and executor are shared: every product trades through one contract, signed by the
+ * same keeper EOA.
  */
 async function buildProductContext(
   cfg: Config,
   product: Product,
   publicClient: PublicClient,
   router: SwapRouter,
-  walletClient: WalletClient | undefined,
+  arb: Arbitrage | undefined,
   account: Account | undefined,
   executor: Executor | undefined,
 ): Promise<ProductContext> {
@@ -66,33 +65,20 @@ async function buildProductContext(
   const gateway = new Gateway(product.gateway, publicClient);
   const monitor = new Monitor(cfg, product, router, vault, gateway, publicClient);
 
-  // A contract (read-only) whenever one is configured, so the bot reads the live on-chain
+  // The contract (read-only) whenever one is configured, so the bot reads the live on-chain
   // floor as the source of truth even in dry-run. Jobs need a signer on top of that.
-  const address = cfg.arbitrageAddresses[product.id];
-  if (!address) return {product, vault, monitor};
+  if (!arb) return {product, vault, monitor};
 
-  const arb = new Arbitrage(address as Address, publicClient, walletClient, account);
-  // A contract built for another vault looks healthy (keeper, floor) but can never trade:
-  // refuse to start, in monitor-only mode too. Catches a stale or swapped address override.
-  const arbVault = await arb.stakingVault();
-  if (!isAddressEqual(arbVault, product.stakingVault))
+  // A vault the owner has not listed looks healthy (keeper, floor) but can never trade: refuse to
+  // start, in monitor-only mode too. Catches a missed `addStakingVault` or a stale address.
+  if (!(await arb.isStakingVault(product.stakingVault)))
     throw new Error(
-      `ARBITRAGE_ADDRESS_${product.id.toUpperCase()} ${address} is built for staking vault ${arbVault}, ` +
-        `not ${product.name} (${product.stakingVault}); fix the override or src/constants.ts`,
+      `Arbitrage ${arb.address} does not list ${product.name} (${product.stakingVault}); ` +
+        "the owner must call addStakingVault, or fix ARBITRAGE_ADDRESS / src/constants.ts",
     );
 
   if (!account || !executor) return {product, vault, monitor, arb};
-
-  const jobs = new Jobs(cfg, product, arb, executor, monitor);
-  const isKeeper = await arb.isKeeper(account.address);
-  console.log(
-    `  ${product.name} executor: ${account.address} keeper=${isKeeper} arb=${address} broadcast=flashbots-protect`,
-  );
-  if (!isKeeper)
-    console.warn(
-      `  ⚠ signer is NOT an enrolled keeper of the ${product.name} contract; its trades will revert in simulation`,
-    );
-  return {product, vault, monitor, arb, jobs};
+  return {product, vault, monitor, arb, jobs: new Jobs(cfg, product, arb, executor, monitor)};
 }
 
 async function describeGate(
@@ -178,6 +164,21 @@ async function main() {
     : undefined;
   const executor = account ? new Executor(cfg, publicClient, account) : undefined;
 
+  // One contract for every product.
+  const arb = cfg.arbitrageAddress
+    ? new Arbitrage(cfg.arbitrageAddress as Address, publicClient, walletClient, account)
+    : undefined;
+  if (arb && account) {
+    const isKeeper = await arb.isKeeper(account.address);
+    console.log(
+      `  executor: ${account.address} keeper=${isKeeper} arb=${arb.address} broadcast=flashbots-protect`,
+    );
+    if (!isKeeper)
+      console.warn(
+        "  ⚠ signer is NOT an enrolled keeper of the contract; its trades will revert in simulation",
+      );
+  }
+
   const products = cfg.products.map((id) => {
     const product = PRODUCTS.find((p) => p.id === id);
     if (!product) throw new Error(`unknown product ${id}`);
@@ -186,15 +187,7 @@ async function main() {
   const contexts: ProductContext[] = [];
   for (const product of products)
     contexts.push(
-      await buildProductContext(
-        cfg,
-        product,
-        publicClient,
-        router,
-        walletClient,
-        account,
-        executor,
-      ),
+      await buildProductContext(cfg, product, publicClient, router, arb, account, executor),
     );
 
   await banner(cfg, contexts);

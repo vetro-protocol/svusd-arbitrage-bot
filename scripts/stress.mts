@@ -101,7 +101,7 @@ function checkAttempts(runs: {label: string}[]) {
 
 /** The whole live bot, wired as src/index.ts wires it, over `client`. */
 function makeBot(arbAddress: Address, over: Partial<Config> = {}, client: PublicClient = publicClient) {
-  const cfg = makeConfig({arbitrageAddresses: {[product.id]: arbAddress}, ...over});
+  const cfg = makeConfig({arbitrageAddress: arbAddress, ...over});
   const vault = new StakingVault(product.stakingVault, client);
   const gateway = new Gateway(product.gateway, client);
   const router = new SwapRouter(new CurveQuoter(client), [], cfg.slippageBps);

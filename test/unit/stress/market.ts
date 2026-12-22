@@ -167,7 +167,14 @@ export class Market {
 
   /** The Arbitrage contract: settle a trade (or revert), as the chain would. */
   settle(direction: Direction, args: readonly unknown[], apply: boolean): bigint {
-    const [, amount, swap, minProfit, profitSwap] = args as [Address, bigint, Swap, bigint, Swap];
+    const [, , amount, swap, minProfit, profitSwap] = args as [
+      Address,
+      Address,
+      bigint,
+      Swap,
+      bigint,
+      Swap,
+    ];
     if (amount === 0n) throw new Revert("ZeroAmount");
     let out: bigint;
     if (direction === "buyAndRedeem") {
@@ -253,7 +260,7 @@ export class Market {
     if (!tx) throw new Error(`unknown tx ${hash}`);
     this.pending.delete(hash);
     this.keeperBalance -= tx.gas * this.baseFee;
-    const amount = tx.args[1] as bigint;
+    const amount = tx.args[2] as bigint;
     try {
       const profit = this.settle(tx.functionName, tx.args, true);
       this.mined.push({direction: tx.functionName, amount, profit, status: "success"});

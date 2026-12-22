@@ -95,7 +95,15 @@ export class Jobs {
       fresh.plan.build(minAmountOut, this.arb.address),
       profitPlan.build((profitPlan.amountOut * tolerance) / 10_000n, this.arb.address),
     ]);
-    const tx = this.arb.execute(direction, address, amountIn, swap, minProfit, profitSwap);
+    const tx = this.arb.execute(
+      direction,
+      this.product.stakingVault,
+      address,
+      amountIn,
+      swap,
+      minProfit,
+      profitSwap,
+    );
     return {
       label:
         `${direction} ${formatUnits(amountIn, decimals)} ${symbol} via ${fresh.plan.venue}, ` +

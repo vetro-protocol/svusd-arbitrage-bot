@@ -20,7 +20,7 @@ export interface SwapRoute {
   hops: CurveHop[];
 }
 
-/** Key of a product, for its env vars (`ARBITRAGE_ADDRESS_<ID>`), constants and the `PRODUCTS` list. */
+/** Key of a product, for its constants and the `PRODUCTS` list. */
 export type ProductId = "svusd" | "svetbtc";
 
 /** All that is specific to one staked token; the rest of the bot is generic. */

@@ -28,15 +28,17 @@ directions:
 
 ## Contract
 
-[`Arbitrage`](contracts/Arbitrage.sol) is generic: it works with any Vetro staking vault (for example
-svetBTC). Deploy one instance for each vault. It is immutable.
+[`Arbitrage`](contracts/Arbitrage.sol) is generic: one instance serves every Vetro staking vault that its owner
+lists (`addStakingVault` / `removeStakingVault`). The keeper names the vault on each call, and the contract refuses
+a vault that is not listed: otherwise a stolen keeper key could pass a fake vault and get past the swap target
+checks. The swap may not call any listed vault, its pegged token or its Gateway. The code is immutable.
 
 ## Products
 
 The bot runs every product in [`src/products.ts`](src/products.ts) (`PRODUCTS`, default `svusd,svetbtc`) from one
 keeper EOA. Each round ticks the products one after another, so a pending trade of one product blocks the
-next: there is one nonce stream. Each product has its own contract (`ARBITRAGE_ADDRESS_<PRODUCT>`); a product
-without one runs monitor-only.
+next: there is one nonce stream. All products trade through one contract (`ARBITRAGE_ADDRESS`); without one the
+bot runs monitor-only. The bot refuses to start if the contract does not list a product's vault.
 
 | Product | Underlying | Curve venue | Gas priced with |
 | --- | --- | --- | --- |
@@ -57,7 +59,8 @@ entries.
 
 ## Add a product
 
-1. Deploy an `Arbitrage` instance for the vault and whitelist it (see [DEPLOY.md](DEPLOY.md)).
+1. List the vault on the contract (`addStakingVault`, owner) and whitelist the contract on the vault and its
+   Gateway (see [DEPLOY.md](DEPLOY.md)).
 2. Add a `Product` to [`src/products.ts`](src/products.ts): addresses, decimals, route, price feed and sizes.
 3. Select the product in [`src/index.ts`](src/index.ts).
 
@@ -109,8 +112,8 @@ that runs the poll loop and serves `GET /status` for the health check.
   Render restarts a stalled keeper. The body carries no key or RPC URL, so it is
   safe on the public URL.
 - **Secrets** (`ETHEREUM_RPC_URL`, `PRIVATE_KEY`) are `sync:false`: set them in the Render
-  dashboard, never in git. `ARBITRAGE_ADDRESS_SVUSD` / `ARBITRAGE_ADDRESS_SVETBTC` default from
-  `src/constants.ts`; set them (also `sync:false`) only to override those defaults, e.g. a redeploy.
+  dashboard, never in git. `ARBITRAGE_ADDRESS` defaults from `src/constants.ts`; set it (also `sync:false`)
+  only to override that default, e.g. a redeploy.
 - **Private broadcast.** Live trades are always sent privately through Flashbots Protect (mainnet only); there is no public-mempool path.
 - **Operational toggles** (`TX_MODE`, `PAUSED`) are also `sync:false`, so they are
   dashboard-owned and a deploy never reverts a hand-flip. Both default safe when

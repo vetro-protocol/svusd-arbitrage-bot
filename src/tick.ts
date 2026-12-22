@@ -17,7 +17,7 @@ export interface TickDeps {
   vault: StakingVault;
   monitor: Monitor;
   health: Health;
-  /** The contract, read for its live floor and tip; absent without ARBITRAGE_ADDRESS. */
+  /** The contract, read for its live floor and tip; absent when no contract is configured. */
   arb?: Arbitrage;
   /** The keeper job; absent in monitor-only mode. */
   jobs?: Jobs;

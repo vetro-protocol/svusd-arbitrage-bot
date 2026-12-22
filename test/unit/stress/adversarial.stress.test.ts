@@ -103,7 +103,7 @@ describe.each(SIDES)("$direction", ({direction, peg, deep}) => {
       expect(bot.wallet.writeContract).not.toHaveBeenCalled();
       const calls = estimate.mock.calls.map(([call]) => call);
       expect(calls.every((c) => c.functionName === direction)).toBe(true);
-      const sizes = calls.map((c) => (c.args as bigint[])[1]);
+      const sizes = calls.map((c) => (c.args as bigint[])[2]);
       expect(sizes.length).toBeGreaterThan(1);
       expect(sizes.length).toBeLessThanOrEqual(3);
       for (let k = 1; k < sizes.length; k++)

@@ -6,9 +6,9 @@
 #
 # Secrets (RPC URL, keeper key) are marked sync:false: Render leaves them unset in
 # the blueprint and you fill them in the dashboard, so no key ever lands in git.
-# ARBITRAGE_ADDRESS_SVUSD / ARBITRAGE_ADDRESS_SVETBTC are also sync:false but optional: they
-# default from src/constants.ts and you set them only to override those defaults. Both products
-# run in this one service, from the one keeper EOA, one after another. Everything else mirrors .env.example
+# ARBITRAGE_ADDRESS is also sync:false but optional: it defaults from src/constants.ts and you set
+# it only to override that default. Both products run in this one service, through the one
+# contract, from the one keeper EOA, one after another. Everything else mirrors .env.example
 # defaults and is safe to commit. Deploys are manual (autoDeploy:false).
 services:
   - type: web
@@ -30,9 +30,7 @@ services:
         sync: false
       - key: PRIVATE_KEY
         sync: false
-      - key: ARBITRAGE_ADDRESS_SVUSD # optional: overrides the src/constants.ts default
-        sync: false
-      - key: ARBITRAGE_ADDRESS_SVETBTC # optional: overrides the src/constants.ts default
+      - key: ARBITRAGE_ADDRESS # optional: overrides the src/constants.ts default
         sync: false
       - key: PRODUCTS # optional: comma list, default "svusd,svetbtc"
         sync: false
