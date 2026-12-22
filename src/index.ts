@@ -23,13 +23,10 @@ import {errorText, registerSecrets} from "./redact.js";
 import {SwapRouter} from "./router.js";
 import {Health, startHealthServer} from "./server.js";
 import {StakingVault} from "./stakingVault.js";
+import {runTick} from "./tick.js";
 import {privateSendTransport} from "./transport.js";
-import {DIRECTIONS, type Opportunity} from "./types.js";
 
 const product = SVUSD_PRODUCT;
-const ONE_SHARE = 10n ** 18n;
-
-const ts = () => new Date().toISOString().slice(11, 19);
 
 /** Human-readable underlying amount. */
 const units = (raw: bigint) => formatUnits(raw, product.underlying.decimals);
@@ -55,16 +52,6 @@ function banner(mode: string, cfg: ReturnType<typeof loadConfig>, floor: string,
     `  Max size:    ${units(product.maxSize)} ${product.underlying.symbol} (zoom on best)`,
   );
   console.log("──────────────────────────────────────────────────────────────");
-}
-
-function fmt(o: Opportunity): string {
-  const flag = o.profitable ? "✅ PROFITABLE" : "  below-gate ";
-  const tag = o.refined ? " (refined)" : "";
-  return (
-    `${flag} ${o.direction.padEnd(12)}${tag} ${units(o.amountIn)}→${units(o.amountOut)} ${product.underlying.symbol} ` +
-    `| profit ${units(o.grossProfit)} gross (${o.grossSpreadBps.toFixed(1)} bps) ` +
-    `- ${units(o.tip)} tip → ${units(o.netProfit)} after gas`
-  );
 }
 
 /** The keeper key is stored without a 0x prefix (see .env.example); viem needs it. */
@@ -149,36 +136,7 @@ async function main() {
   const health = new Health(mode, cfg.txMode, cfg.paused, cfg.healthStaleMs);
   startHealthServer(health, cfg.port);
 
-  const tick = async (): Promise<void> => {
-    try {
-      const fairValue = await vault.previewRedeem(ONE_SHARE);
-      console.log(
-        `[${ts()}] ${product.name} fair value=${Number(formatUnits(fairValue, 18)).toFixed(4)}`,
-      );
-
-      const gasCost = await monitor.currentGasCost();
-      if (gasCost === null) {
-        console.log("  gas: unpriceable this tick, not trading");
-        return;
-      }
-      console.log(`  gas: ~${units(gasCost)} ${product.underlying.symbol}/trade (live)`);
-
-      const [minProfitBps, tipBps] = arb
-        ? (await Promise.all([arb.minProfitBps(), arb.tipBps()])).map(Number)
-        : [cfg.minProfitBps, cfg.tipBps];
-      const opps = await monitor.scan(minProfitBps, gasCost, tipBps);
-      if (!opps.length) console.log("  no quotable opportunities this tick");
-      // Every probe, plus only the best refined size of each direction (opps is best first).
-      const bestRefined = DIRECTIONS.map((d) => opps.find((o) => o.refined && o.direction === d));
-      for (const o of opps) if (!o.refined || bestRefined.includes(o)) console.log(`  ${fmt(o)}`);
-
-      await jobs?.execute(opps, minProfitBps, gasCost, tipBps);
-    } catch (e) {
-      const msg = errorText(e);
-      console.error(`[${ts()}] tick error:`, msg);
-      health.recordError(msg);
-    }
-  };
+  const tick = () => runTick({cfg, product, vault, monitor, health, arb, jobs});
 
   // Serialize ticks: schedule the next only after the current resolves, so a slow tick (a live tx
   // blocks until mined) can never overlap and broadcast a duplicate trade. tickStart/tickEnd

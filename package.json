@@ -13,7 +13,9 @@
     "format": "biome check --write",
     "test": "vitest run",
     "test:watch": "vitest",
-    "rehearse": "bash scripts/rehearse.sh"
+    "test:stress": "vitest run test/unit/stress",
+    "rehearse": "bash scripts/rehearse.sh",
+    "stress": "bash scripts/fork.sh scripts/stress.mts"
   },
   "dependencies": {
     "dotenv": "^16.4.7",

@@ -61,6 +61,27 @@ never submits a transaction. `npm run typecheck` and `npm run build` must pass, 
 `forge test` runs the contract's fork suite against mainnet. `npm run rehearse` runs the full
 bot against an anvil fork.
 
+## Stress tests
+
+Two layers check that, under stress, the bot either trades at a profit or does nothing. It must never
+broadcast a trade that loses or reverts, crash the loop, or go past its size and attempt limits.
+
+- **`npm run test:stress`** (part of `npm test`, no RPC): [`test/unit/stress/`](test/unit/stress/) runs the real
+  bot against a simulated chain ([`market.ts`](test/unit/stress/market.ts)): a constant-product sVUSD pool at
+  any peg and depth, the vault, the Gateway, the price feed, the base fee and a model of the contract.
+  - `peg`: depegs from 0.8 to 1.25 at 4 pool depths, checked against a brute-force best size.
+  - `gas`: the monitor's gate and the executor's cap agree at every base fee, plus spikes and a keeper
+    without enough ETH.
+  - `adversarial`: front-runs, sandwiches, attempts that revert at every size, yield mid-tick and
+    drained pools.
+  - `infra`: seeded RPC faults (rejects, garbage values, hangs), a bad ETH price and broken or lying
+    aggregators.
+- **`npm run stress`** (needs `ETHEREUM_RPC_URL` and Foundry): [`scripts/stress.mts`](scripts/stress.mts) runs the
+  same kinds of scenario on an anvil mainnet fork, against the real pools and contract. Every scenario starts
+  from one snapshot, and the run ends with a summary table. Push sizes are tunables at the top of the script.
+
+Tests marked `it.fails` pin a **known gap**. The test fails today, and once the gap is fixed, turn it into `it`.
+
 ## Deploy (Render)
 
 [`render.yaml`](render.yaml) is a one-service blueprint: a single `web` instance
