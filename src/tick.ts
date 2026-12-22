@@ -50,7 +50,7 @@ export async function runTick({cfg, product, vault, monitor, health, arb, jobs}:
 
     const gasCost = await monitor.currentGasCost();
     if (gasCost === null) {
-      console.log("  gas: unpriceable this tick, not trading");
+      console.log(`  ${product.name} gas: unpriceable this tick, not trading`);
       return;
     }
     console.log(`  gas: ~${units(gasCost)} ${product.underlying.symbol}/trade (live)`);
@@ -67,8 +67,20 @@ export async function runTick({cfg, product, vault, monitor, health, arb, jobs}:
 
     await jobs?.execute(opps, minProfitBps, gasCost, tipBps);
   } catch (e) {
-    const msg = errorText(e);
+    const msg = `${product.name}: ${errorText(e)}`;
     console.error(`[${ts()}] tick error:`, msg);
     health.recordError(msg);
   }
+}
+
+/**
+ * One round: every product's tick, strictly one after another. All products share the keeper EOA, so
+ * a live trade must be mined (or time out) before the next product may send: one nonce stream.
+ * `runTick` never throws, so one product's failure never skips the others.
+ */
+export async function runRound(
+  ticks: TickDeps[],
+  tick: (deps: TickDeps) => Promise<void> = runTick,
+) {
+  for (const deps of ticks) await tick(deps);
 }

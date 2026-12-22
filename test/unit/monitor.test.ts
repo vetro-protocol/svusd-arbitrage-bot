@@ -4,11 +4,17 @@ import {afterEach, describe, expect, it, vi} from "vitest";
 import type {Config} from "../../src/config.js";
 import type {Gateway} from "../../src/gateway.js";
 import {Monitor} from "../../src/monitor.js";
-import {type Product, profitRoute, SVUSD_PRODUCT, sellRoute} from "../../src/products.js";
+import {
+  type Product,
+  profitRoute,
+  SVETBTC_PRODUCT,
+  SVUSD_PRODUCT,
+  sellRoute,
+} from "../../src/products.js";
 import type {SwapRouter} from "../../src/router.js";
 import type {StakingVault} from "../../src/stakingVault.js";
 import type {Opportunity} from "../../src/types.js";
-import {ARB, BTC_PRODUCT, fakePublicClient, makeConfig} from "./helpers.js";
+import {ARB, fakePublicClient, makeConfig} from "./helpers.js";
 
 const USDC = 10n ** 6n;
 const GWEI = 10n ** 9n;
@@ -184,7 +190,7 @@ describe("Monitor.currentGasCost", () => {
 
   it("prices gas in an 8-decimal underlying", async () => {
     // 0.001 ETH at 0.03 BTC/ETH is 0.00003 BTC
-    expect(await gasCost({ethPrice: 3_000_000n, product: BTC_PRODUCT})).toBe(3_000n);
+    expect(await gasCost({ethPrice: 3_000_000n, product: SVETBTC_PRODUCT})).toBe(3_000n);
   });
 
   it("prices the base fee, not the max fee", async () => {

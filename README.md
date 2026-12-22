@@ -31,6 +31,20 @@ directions:
 [`Arbitrage`](contracts/Arbitrage.sol) is generic: it works with any Vetro staking vault (for example
 svetBTC). Deploy one instance for each vault. It is immutable.
 
+## Products
+
+The bot runs every product in [`src/products.ts`](src/products.ts) (`PRODUCTS`, default `svusd,svetbtc`) from one
+keeper EOA. Each round ticks the products one after another, so a pending trade of one product blocks the
+next: there is one nonce stream. Each product has its own contract (`ARBITRAGE_ADDRESS_<PRODUCT>`); a product
+without one runs monitor-only.
+
+| Product | Underlying | Curve venue | Gas priced with |
+| --- | --- | --- | --- |
+| sVUSD | USDC | USDC/crvUSD → crvUSD/sVUSD | Chainlink ETH/USD |
+| svetBTC | WBTC | WBTC/svetBTC | Chainlink ETH/BTC |
+
+The WBTC/svetBTC pool is very small, so svetBTC trades are small too (probes up to 0.02 WBTC, max 0.05).
+
 - **Keeper:** can only trade. Each trade must make at least `minProfitBps`, which cannot be 0.
 - **Owner:** controls keepers, beneficiary, `minProfitBps`, `tipBps` and `sweep`.
 - **Swaps** (the trade and the profit swap) are calldata that the keeper supplies. They cannot target the vault,
@@ -95,8 +109,8 @@ that runs the poll loop and serves `GET /status` for the health check.
   Render restarts a stalled keeper. The body carries no key or RPC URL, so it is
   safe on the public URL.
 - **Secrets** (`ETHEREUM_RPC_URL`, `PRIVATE_KEY`) are `sync:false`: set them in the Render
-  dashboard, never in git. `ARBITRAGE_ADDRESS` defaults from `src/constants.ts`; set it (also
-  `sync:false`) only to override that default, e.g. a redeploy.
+  dashboard, never in git. `ARBITRAGE_ADDRESS_SVUSD` / `ARBITRAGE_ADDRESS_SVETBTC` default from
+  `src/constants.ts`; set them (also `sync:false`) only to override those defaults, e.g. a redeploy.
 - **Private broadcast.** Live trades are always sent privately through Flashbots Protect (mainnet only); there is no public-mempool path.
 - **Operational toggles** (`TX_MODE`, `PAUSED`) are also `sync:false`, so they are
   dashboard-owned and a deploy never reverts a hand-flip. Both default safe when

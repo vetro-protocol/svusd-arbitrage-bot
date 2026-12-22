@@ -11,6 +11,8 @@ export interface HealthSnapshot {
   mode: string;
   txMode: string;
   paused: boolean;
+  /** Products the loop ticks, in order. */
+  products: string[];
   uptimeSec: number;
   lastTickAt: string | null;
   ticks: number;
@@ -29,6 +31,7 @@ export class Health {
     private readonly txMode: string,
     private readonly paused: boolean,
     private readonly staleMs: number,
+    private readonly products: string[] = [],
   ) {}
 
   /** Reset the freshness clock so the tick has a full window to complete. */
@@ -60,6 +63,7 @@ export class Health {
       mode: this.mode,
       txMode: this.txMode,
       paused: this.paused,
+      products: this.products,
       uptimeSec: Math.floor((now - this.startedAt) / 1000),
       lastTickAt: this.lastTickAt ? new Date(this.lastTickAt).toISOString() : null,
       ticks: this.ticks,

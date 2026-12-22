@@ -8,6 +8,9 @@ import {loadConfig} from "../../src/config.js";
 const KNOBS = [
   "PRIVATE_KEY",
   "ARBITRAGE_ADDRESS",
+  "ARBITRAGE_ADDRESS_SVUSD",
+  "ARBITRAGE_ADDRESS_SVETBTC",
+  "PRODUCTS",
   "MIN_PROFIT_BPS",
   "TIP_BPS",
   "PRIORITY_FEE_GWEI",
@@ -72,7 +75,8 @@ describe("loadConfig fees and tip", () => {
 
 describe("loadConfig health window", () => {
   it("defaults to more than the receipt timeout", () => {
-    expect(loadWith({}).healthStaleMs).toBe(300_000);
+    // Two products, each of which may wait out the 180 s receipt timeout in one round.
+    expect(loadWith({}).healthStaleMs).toBe(420_000);
   });
 });
 
@@ -88,12 +92,12 @@ describe("loadConfig bounded knobs", () => {
 });
 
 describe("loadConfig live-mode refinements", () => {
-  it("leaves the address unset until the contract is deployed", () => {
-    expect(loadWith({PRIVATE_KEY: KEY}).arbitrageAddress).toBeUndefined();
+  it("leaves the addresses unset until the contracts are deployed", () => {
+    expect(loadWith({PRIVATE_KEY: KEY}).arbitrageAddresses).toEqual({});
   });
 
   it("rejects TX_MODE=live without a private key", () => {
-    expect(() => loadWith({TX_MODE: "live"})).toThrow();
+    expect(() => loadWith({TX_MODE: "live", ARBITRAGE_ADDRESS_SVUSD: ARB})).toThrow();
   });
 
   it("rejects TX_MODE=live without an address", () => {
@@ -102,19 +106,53 @@ describe("loadConfig live-mode refinements", () => {
 
   it("rejects TX_MODE=live with a zero-address override", () => {
     expect(() =>
-      loadWith({TX_MODE: "live", PRIVATE_KEY: KEY, ARBITRAGE_ADDRESS: zeroAddress}),
+      loadWith({TX_MODE: "live", PRIVATE_KEY: KEY, ARBITRAGE_ADDRESS_SVUSD: zeroAddress}),
     ).toThrow();
   });
 
-  it("rejects a malformed private key", () => {
-    expect(() => loadWith({PRIVATE_KEY: "0xnothex", ARBITRAGE_ADDRESS: ARB})).toThrow();
+  it("rejects TX_MODE=live when the only address is for a product not in PRODUCTS", () => {
+    expect(() =>
+      loadWith({
+        TX_MODE: "live",
+        PRIVATE_KEY: KEY,
+        PRODUCTS: "svusd",
+        ARBITRAGE_ADDRESS_SVETBTC: ARB,
+      }),
+    ).toThrow("TX_MODE");
   });
 
-  it("lets ARBITRAGE_ADDRESS override the constants default", () => {
-    const c = loadWith({TX_MODE: "live", PRIVATE_KEY: KEY, ARBITRAGE_ADDRESS: ARB});
+  it("rejects a malformed private key", () => {
+    expect(() => loadWith({PRIVATE_KEY: "0xnothex", ARBITRAGE_ADDRESS_SVUSD: ARB})).toThrow();
+  });
+
+  it("lets ARBITRAGE_ADDRESS_<ID> override the constants default, per product", () => {
+    const c = loadWith({TX_MODE: "live", PRIVATE_KEY: KEY, ARBITRAGE_ADDRESS_SVETBTC: ARB});
     expect(c.txMode).toBe("live");
     expect(c.privateKey).toBe(KEY);
-    expect(c.arbitrageAddress).toBe(ARB);
+    expect(c.arbitrageAddresses).toEqual({svetbtc: ARB});
+  });
+
+  it("refuses the legacy single ARBITRAGE_ADDRESS", () => {
+    expect(() => loadWith({ARBITRAGE_ADDRESS: ARB})).toThrow("ARBITRAGE_ADDRESS_SVUSD");
+  });
+});
+
+describe("loadConfig PRODUCTS", () => {
+  it("runs every product by default", () => {
+    expect(loadWith({}).products).toEqual(["svusd", "svetbtc"]);
+  });
+
+  it("keeps the given order, trims, lowercases and drops duplicates", () => {
+    expect(loadWith({PRODUCTS: " svetBTC ,svusd,svusd"}).products).toEqual(["svetbtc", "svusd"]);
+  });
+
+  it("drops the addresses of products it does not run", () => {
+    const c = loadWith({PRODUCTS: "svetbtc", ARBITRAGE_ADDRESS_SVUSD: ARB});
+    expect(c.arbitrageAddresses).toEqual({});
+  });
+
+  it.each(["svbtc", ",", "svusd,nope"])("rejects PRODUCTS=%s", (v) => {
+    expect(() => loadWith({PRODUCTS: v})).toThrow("PRODUCTS");
   });
 });
 
