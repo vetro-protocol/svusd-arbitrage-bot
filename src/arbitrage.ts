@@ -6,15 +6,17 @@ import {
   parseAbi,
   type WalletClient,
 } from "viem";
+import type {TxFees} from "./gas.js";
 import type {Swap} from "./swapBuilder.js";
 import type {Direction} from "./types.js";
 
 const ARBITRAGE_ABI = parseAbi([
   "struct SwapParams { address target; address approveTarget; bytes swapCalldata; uint256 minAmountOut; }",
-  "function buyAndRedeem(address underlying, uint256 amount, SwapParams buy, uint256 minProfit) returns (uint256 profit)",
-  "function mintAndSell(address underlying, uint256 amount, SwapParams sell, uint256 minProfit) returns (uint256 profit)",
+  "function buyAndRedeem(address underlying, uint256 amount, SwapParams buy, uint256 minProfit, SwapParams profitSwap) returns (uint256 profit)",
+  "function mintAndSell(address underlying, uint256 amount, SwapParams sell, uint256 minProfit, SwapParams profitSwap) returns (uint256 profit)",
   "function isKeeper(address account) view returns (bool)",
   "function minProfitBps() view returns (uint256)",
+  "function tipBps() view returns (uint256)",
   "function stakingVault() view returns (address)",
 ]);
 
@@ -52,6 +54,15 @@ export class Arbitrage {
     });
   }
 
+  /** The live share of the profit (bps) that the contract tips to the builder. The bot's gate mirrors this. */
+  tipBps(): Promise<bigint> {
+    return this.publicClient.readContract({
+      address: this.address,
+      abi: ARBITRAGE_ABI,
+      functionName: "tipBps",
+    });
+  }
+
   /** The staking vault the contract was deployed for (immutable). */
   stakingVault(): Promise<Address> {
     return this.publicClient.readContract({
@@ -64,7 +75,8 @@ export class Arbitrage {
   /**
    * Simulate/send pair over one shared gas limit, resolved once and reused. Both legs must
    * carry the SAME limit: a simulation run without one proves only that the call does not
-   * revert, never that it fits the gas the broadcast will supply.
+   * revert, never that it fits the gas the broadcast will supply. Likewise both carry the fees, so the simulation
+   * also proves that the keeper's balance covers `gas * maxFeePerGas`.
    */
   execute(
     direction: Direction,
@@ -72,25 +84,33 @@ export class Arbitrage {
     amount: bigint,
     swap: Swap,
     minProfit: bigint,
+    profitSwap: Swap,
   ) {
     const call = {
       address: this.address,
       abi: ARBITRAGE_ABI,
       functionName: direction,
-      args: [underlying, amount, swap, minProfit],
+      args: [underlying, amount, swap, minProfit, profitSwap],
       account: this.account,
     } as const;
 
     let limit: Promise<bigint> | undefined;
-    const simulate = async () => {
-      // A limit only constrains a call that is actually sent, so read-only mode skips the estimate.
-      if (this.walletClient) limit ??= this.withMargin(this.publicClient.estimateContractGas(call));
-      return this.publicClient.simulateContract({...call, gas: await limit});
+    const simulate = async (fees: TxFees) => {
+      // Limit and fees only constrain a call that is actually sent, so read-only mode skips both.
+      if (!this.walletClient) return this.publicClient.simulateContract(call);
+      limit ??= this.withMargin(this.publicClient.estimateContractGas(call));
+      const {maxFeePerGas, maxPriorityFeePerGas} = fees;
+      return this.publicClient.simulateContract({
+        ...call,
+        gas: await limit,
+        maxFeePerGas,
+        maxPriorityFeePerGas,
+      });
     };
-    const send = async (): Promise<Hash> => {
+    const send = async (fees: TxFees): Promise<Hash> => {
       if (!this.walletClient)
         throw new Error("Arbitrage.execute: no wallet client (read-only mode)");
-      const {request} = await simulate();
+      const {request} = await simulate(fees);
       // biome-ignore lint/suspicious/noExplicitAny: request type is the simulate union
       return this.walletClient.writeContract(request as any);
     };

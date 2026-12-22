@@ -11,6 +11,7 @@ import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/Reentrancy
 import {Arbitrage} from "../contracts/Arbitrage.sol";
 import {IMorpho} from "../contracts/interfaces/IMorpho.sol";
 import {IStakingVault} from "../contracts/interfaces/IStakingVault.sol";
+import {IWETH} from "../contracts/interfaces/IWETH.sol";
 
 interface IVaultAdmin {
     function previewDeposit(uint256 assets_) external view returns (uint256);
@@ -58,13 +59,28 @@ contract SplitRouter {
 contract ReentrantRouter {
     function swap(Arbitrage arbitrage_, IERC20 underlying_) external {
         Arbitrage.SwapParams memory _buy;
-        arbitrage_.buyAndRedeem(underlying_, 1, _buy, 0);
+        arbitrage_.buyAndRedeem(underlying_, 1, _buy, 0, _buy);
+    }
+}
+
+/// @dev Profit swap: pulls `amountIn_` (or all it may, when 0) and pays `RATE` WETH per unit, from its own balance
+contract ProfitRouter {
+    using SafeERC20 for IERC20;
+
+    uint256 public constant RATE = 1e9;
+
+    function swap(IERC20 tokenIn_, uint256 amountIn_, IERC20 weth_) external {
+        if (amountIn_ == 0) amountIn_ = tokenIn_.allowance(msg.sender, address(this));
+        tokenIn_.safeTransferFrom(msg.sender, address(this), amountIn_);
+        weth_.safeTransfer(msg.sender, amountIn_ * RATE);
     }
 }
 
 abstract contract ArbitrageTestBase is Test {
     IMorpho constant MORPHO = IMorpho(0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb);
+    IWETH constant WETH = IWETH(0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2);
     uint256 constant MIN_PROFIT_BPS = 30;
+    uint256 constant TIP_BPS = 2_000;
 
     IStakingVault stakingVault;
     IERC20 underlying;
@@ -74,11 +90,13 @@ abstract contract ArbitrageTestBase is Test {
 
     Arbitrage arbitrage;
     StubRouter router;
+    ProfitRouter profitRouter;
 
     address owner = makeAddr("owner");
     address keeper = makeAddr("keeper");
     address beneficiary = makeAddr("beneficiary");
     address stranger = makeAddr("stranger");
+    address builder = makeAddr("builder");
 
     function _configure() internal virtual;
 
@@ -87,7 +105,11 @@ abstract contract ArbitrageTestBase is Test {
         _configure();
 
         router = new StubRouter();
-        arbitrage = new Arbitrage(stakingVault, MORPHO, beneficiary, keeper, owner, MIN_PROFIT_BPS);
+        profitRouter = new ProfitRouter();
+        deal(address(WETH), address(profitRouter), 1e30);
+        vm.deal(address(WETH), 1e30); // backs the dealt WETH, so that withdrawals work
+        vm.coinbase(builder);
+        arbitrage = new Arbitrage(stakingVault, MORPHO, WETH, beneficiary, keeper, owner, MIN_PROFIT_BPS, TIP_BPS);
         gateway = arbitrage.peggedToken().gateway();
 
         vm.prank(_vaultOwner());
@@ -130,8 +152,45 @@ abstract contract ArbitrageTestBase is Test {
     }
 
     function _execute(Arbitrage.SwapParams memory buy_, uint256 minProfit_) internal returns (uint256) {
+        return _execute(buy_, minProfit_, _profitSwap());
+    }
+
+    function _execute(Arbitrage.SwapParams memory buy_, uint256 minProfit_, Arbitrage.SwapParams memory profitSwap_)
+        internal
+        returns (uint256)
+    {
         vm.prank(keeper);
-        return arbitrage.buyAndRedeem(underlying, amount, buy_, minProfit_);
+        return arbitrage.buyAndRedeem(underlying, amount, buy_, minProfit_, profitSwap_);
+    }
+
+    /// @dev Swap all of the profit to WETH
+    function _profitSwap() internal view returns (Arbitrage.SwapParams memory) {
+        return _profitSwap(0);
+    }
+
+    function _profitSwap(uint256 amountIn_) internal view returns (Arbitrage.SwapParams memory) {
+        return _swapParams(
+            address(profitRouter),
+            address(profitRouter),
+            abi.encodeCall(ProfitRouter.swap, (underlying, amountIn_, IERC20(address(WETH))))
+        );
+    }
+
+    function _wethFor(uint256 profit_) internal pure returns (uint256) {
+        return profit_ * 1e9;
+    }
+
+    function _tipOf(uint256 wethOut_) internal view returns (uint256) {
+        return Math.mulDiv(wethOut_, arbitrage.tipBps(), 10_000);
+    }
+
+    /// @dev Asserts the payout of a fully swapped `profit_` to `to_`
+    function _assertPayout(address to_, uint256 profit_) internal view {
+        uint256 _weth = _wethFor(profit_);
+        assertEq(underlying.balanceOf(to_), 0);
+        assertEq(WETH.balanceOf(to_), _weth - _tipOf(_weth));
+        assertEq(builder.balance, _tipOf(_weth));
+        assertGt(builder.balance, 0);
     }
 
     function _expectedProfit(uint256 shares_) internal view returns (uint256) {
@@ -162,13 +221,73 @@ abstract contract ArbitrageForkTest is ArbitrageTestBase {
 
         // when
         vm.expectEmit(address(arbitrage));
-        emit Arbitrage.ArbitrageExecuted(Arbitrage.Direction.BuyAndRedeem, address(underlying), amount, _expected);
+        emit Arbitrage.ArbitrageExecuted(
+            Arbitrage.Direction.BuyAndRedeem,
+            address(underlying),
+            amount,
+            _expected,
+            _wethFor(_expected),
+            _tipOf(_wethFor(_expected))
+        );
         uint256 _profit = _execute(_params, 0);
 
         // then
         assertGt(_profit, 0);
         assertEq(_profit, _expected);
-        assertEq(underlying.balanceOf(beneficiary), _expected);
+        _assertPayout(beneficiary, _expected);
+    }
+
+    function test_buyAndRedeem_sendsUnswappedProfitToBeneficiary() public {
+        // given: the profit swap takes only half of the profit
+        uint256 _expected = _expectedProfit(profitableShares);
+        uint256 _swapped = _expected / 2;
+
+        // when
+        _execute(_buy(profitableShares), 0, _profitSwap(_swapped));
+
+        // then
+        assertEq(underlying.balanceOf(beneficiary), _expected - _swapped);
+        assertEq(WETH.balanceOf(beneficiary), _wethFor(_swapped) - _tipOf(_wethFor(_swapped)));
+        assertEq(builder.balance, _tipOf(_wethFor(_swapped)));
+        assertEq(underlying.balanceOf(address(arbitrage)), 0);
+    }
+
+    function test_buyAndRedeem_tipsNothingIfTipBpsIsZero() public {
+        // given
+        vm.prank(owner);
+        arbitrage.updateTipBps(0);
+
+        // when
+        uint256 _profit = _execute(_buy(profitableShares), 0);
+
+        // then
+        assertEq(builder.balance, 0);
+        assertEq(WETH.balanceOf(beneficiary), _wethFor(_profit));
+    }
+
+    function test_buyAndRedeem_tipsAllIfTipBpsIsMax() public {
+        // given
+        vm.prank(owner);
+        arbitrage.updateTipBps(10_000);
+
+        // when
+        uint256 _profit = _execute(_buy(profitableShares), 0);
+
+        // then
+        assertEq(builder.balance, _wethFor(_profit));
+        assertEq(WETH.balanceOf(beneficiary), 0);
+    }
+
+    function test_buyAndRedeem_revertsIfProfitSwapOutputIsBelowMinAmountOut() public {
+        // given
+        uint256 _weth = _wethFor(_expectedProfit(profitableShares));
+        Arbitrage.SwapParams memory _profitParams = _profitSwap();
+        _profitParams.minAmountOut = _weth + 1;
+        Arbitrage.SwapParams memory _params = _buy(profitableShares);
+
+        // then
+        vm.expectRevert(abi.encodeWithSelector(Arbitrage.InsufficientOutput.selector, _weth, _weth + 1));
+        _execute(_params, 0, _profitParams);
     }
 
     function test_buyAndRedeem_leavesNoTokensOrApprovals() public {
@@ -179,7 +298,10 @@ abstract contract ArbitrageForkTest is ArbitrageTestBase {
         assertEq(underlying.balanceOf(address(arbitrage)), 0);
         assertEq(stakingVault.balanceOf(address(arbitrage)), 0);
         assertEq(arbitrage.peggedToken().balanceOf(address(arbitrage)), 0);
+        assertEq(WETH.balanceOf(address(arbitrage)), 0);
+        assertEq(address(arbitrage).balance, 0);
         assertEq(underlying.allowance(address(arbitrage), address(router)), 0);
+        assertEq(underlying.allowance(address(arbitrage), address(profitRouter)), 0);
         assertEq(underlying.allowance(address(arbitrage), address(MORPHO)), 0);
     }
 
@@ -191,7 +313,7 @@ abstract contract ArbitrageForkTest is ArbitrageTestBase {
         uint256 _profit = _execute(_buy(profitableShares), 0);
 
         // then
-        assertEq(underlying.balanceOf(beneficiary), _profit);
+        _assertPayout(beneficiary, _profit);
         assertEq(underlying.balanceOf(address(arbitrage)), 123);
     }
 
@@ -220,8 +342,8 @@ abstract contract ArbitrageForkTest is ArbitrageTestBase {
         uint256 _profit = _execute(_buy(profitableShares), 0);
 
         // then
-        assertEq(underlying.balanceOf(stranger), _profit);
-        assertEq(underlying.balanceOf(beneficiary), 0);
+        _assertPayout(stranger, _profit);
+        assertEq(WETH.balanceOf(beneficiary), 0);
     }
 
     function testFuzz_buyAndRedeem_neverLowersBalance(uint256 amountIn_, uint256 shares_, uint256 balance_) public {
@@ -235,7 +357,7 @@ abstract contract ArbitrageForkTest is ArbitrageTestBase {
 
         // when
         vm.prank(keeper);
-        try arbitrage.buyAndRedeem(underlying, amount, _params, 0) {} catch {}
+        try arbitrage.buyAndRedeem(underlying, amount, _params, 0, _profitSwap()) {} catch {}
 
         // then
         assertEq(underlying.balanceOf(address(arbitrage)), balance_);
@@ -324,7 +446,7 @@ abstract contract ArbitrageForkTest is ArbitrageTestBase {
 
         vm.prank(owner);
         vm.expectRevert(Arbitrage.CallerIsNotKeeper.selector);
-        arbitrage.buyAndRedeem(underlying, amount, _params, 0);
+        arbitrage.buyAndRedeem(underlying, amount, _params, 0, _profitSwap());
     }
 
     function test_onMorphoFlashLoan_revertsIfCallerIsNotMorpho() public {
@@ -337,19 +459,20 @@ abstract contract ArbitrageForkTest is ArbitrageTestBase {
                                SWAP SAFETY
     //////////////////////////////////////////////////////////////*/
 
-    function _protectedTargets() private view returns (address[6] memory) {
+    function _protectedTargets() private view returns (address[7] memory) {
         return [
             address(stakingVault),
             address(arbitrage.peggedToken()),
             address(underlying),
             gateway,
             address(MORPHO),
-            address(arbitrage)
+            address(arbitrage),
+            address(WETH)
         ];
     }
 
     function test_buyAndRedeem_revertsIfTargetIsProtected() public {
-        address[6] memory _targets = _protectedTargets();
+        address[7] memory _targets = _protectedTargets();
         for (uint256 i; i < _targets.length; ++i) {
             vm.expectRevert(abi.encodeWithSelector(Arbitrage.ProtectedSwapTarget.selector, _targets[i]));
             _execute(_swapParams(_targets[i], address(router), ""), 0);
@@ -357,11 +480,38 @@ abstract contract ArbitrageForkTest is ArbitrageTestBase {
     }
 
     function test_buyAndRedeem_revertsIfApproveTargetIsProtected() public {
-        address[6] memory _targets = _protectedTargets();
+        address[7] memory _targets = _protectedTargets();
         for (uint256 i; i < _targets.length; ++i) {
             vm.expectRevert(abi.encodeWithSelector(Arbitrage.ProtectedSwapTarget.selector, _targets[i]));
             _execute(_swapParams(address(router), _targets[i], ""), 0);
         }
+    }
+
+    function test_buyAndRedeem_revertsIfProfitSwapTargetIsProtected() public {
+        address[7] memory _targets = _protectedTargets();
+        Arbitrage.SwapParams memory _params = _buy(profitableShares);
+        for (uint256 i; i < _targets.length; ++i) {
+            vm.expectRevert(abi.encodeWithSelector(Arbitrage.ProtectedSwapTarget.selector, _targets[i]));
+            _execute(_params, 0, _swapParams(_targets[i], address(profitRouter), ""));
+        }
+    }
+
+    function test_buyAndRedeem_revertsIfProfitSwapApproveTargetIsProtected() public {
+        address[7] memory _targets = _protectedTargets();
+        Arbitrage.SwapParams memory _params = _buy(profitableShares);
+        for (uint256 i; i < _targets.length; ++i) {
+            vm.expectRevert(abi.encodeWithSelector(Arbitrage.ProtectedSwapTarget.selector, _targets[i]));
+            _execute(_params, 0, _swapParams(address(profitRouter), _targets[i], ""));
+        }
+    }
+
+    function test_receive_revertsIfSenderIsNotWeth() public {
+        vm.deal(stranger, 1 ether);
+        vm.prank(stranger);
+        (bool _success, bytes memory _result) = address(arbitrage).call{value: 1}("");
+
+        assertFalse(_success);
+        assertEq(_result, abi.encodeWithSelector(Arbitrage.CallerIsNotWeth.selector));
     }
 
     function test_buyAndRedeem_revertsIfAmountIsZero() public {
@@ -369,7 +519,7 @@ abstract contract ArbitrageForkTest is ArbitrageTestBase {
 
         vm.prank(keeper);
         vm.expectRevert(Arbitrage.AmountIsZero.selector);
-        arbitrage.buyAndRedeem(underlying, 0, _params, 0);
+        arbitrage.buyAndRedeem(underlying, 0, _params, 0, _profitSwap());
     }
 
     function test_buyAndRedeem_revertsIfUnderlyingIsNotSupported() public {
@@ -381,7 +531,7 @@ abstract contract ArbitrageForkTest is ArbitrageTestBase {
         // then
         vm.prank(keeper);
         vm.expectRevert(abi.encodeWithSignature("UnsupportedToken(address)", address(_weth)));
-        arbitrage.buyAndRedeem(_weth, 1 ether, _swapParams(address(router), address(router), _data), 0);
+        arbitrage.buyAndRedeem(_weth, 1 ether, _swapParams(address(router), address(router), _data), 0, _profitSwap());
     }
 
     function test_buyAndRedeem_revertsOnReentrancy() public {
@@ -417,7 +567,7 @@ abstract contract ArbitrageForkTest is ArbitrageTestBase {
 
     function _mintAndSell(Arbitrage.SwapParams memory sell_, uint256 minProfit_) private returns (uint256) {
         vm.prank(keeper);
-        return arbitrage.mintAndSell(underlying, amount, sell_, minProfit_);
+        return arbitrage.mintAndSell(underlying, amount, sell_, minProfit_, _profitSwap());
     }
 
     function test_mintAndSell_sendsProfitToBeneficiary() public {
@@ -427,12 +577,19 @@ abstract contract ArbitrageForkTest is ArbitrageTestBase {
 
         // when
         vm.expectEmit(address(arbitrage));
-        emit Arbitrage.ArbitrageExecuted(Arbitrage.Direction.MintAndSell, address(underlying), amount, _expected);
+        emit Arbitrage.ArbitrageExecuted(
+            Arbitrage.Direction.MintAndSell,
+            address(underlying),
+            amount,
+            _expected,
+            _wethFor(_expected),
+            _tipOf(_wethFor(_expected))
+        );
         uint256 _profit = _mintAndSell(_params, _expected);
 
         // then
         assertEq(_profit, _expected);
-        assertEq(underlying.balanceOf(beneficiary), _expected);
+        _assertPayout(beneficiary, _expected);
     }
 
     function test_mintAndSell_leavesNoTokensOrApprovals() public {
@@ -446,6 +603,8 @@ abstract contract ArbitrageForkTest is ArbitrageTestBase {
         assertEq(underlying.allowance(address(arbitrage), gateway), 0);
         assertEq(underlying.allowance(address(arbitrage), address(MORPHO)), 0);
         assertEq(arbitrage.peggedToken().allowance(address(arbitrage), address(stakingVault)), 0);
+        assertEq(WETH.balanceOf(address(arbitrage)), 0);
+        assertEq(address(arbitrage).balance, 0);
     }
 
     function test_mintAndSell_keepsUnsoldSharesForSweep() public {
@@ -525,7 +684,7 @@ abstract contract ArbitrageForkTest is ArbitrageTestBase {
     }
 
     function test_mintAndSell_revertsIfTargetIsProtected() public {
-        address[6] memory _targets = _protectedTargets();
+        address[7] memory _targets = _protectedTargets();
         for (uint256 i; i < _targets.length; ++i) {
             vm.expectRevert(abi.encodeWithSelector(Arbitrage.ProtectedSwapTarget.selector, _targets[i]));
             _mintAndSell(_swapParams(_targets[i], address(router), ""), 0);
@@ -537,7 +696,7 @@ abstract contract ArbitrageForkTest is ArbitrageTestBase {
 
         vm.prank(owner);
         vm.expectRevert(Arbitrage.CallerIsNotKeeper.selector);
-        arbitrage.mintAndSell(underlying, amount, _params, 0);
+        arbitrage.mintAndSell(underlying, amount, _params, 0, _profitSwap());
     }
 
     function test_mintAndSell_revertsOnReentrancy() public {
@@ -565,7 +724,7 @@ abstract contract ArbitrageForkTest is ArbitrageTestBase {
 
         // when
         vm.prank(keeper);
-        try arbitrage.mintAndSell(underlying, amount, _params, 0) {} catch {}
+        try arbitrage.mintAndSell(underlying, amount, _params, 0, _profitSwap()) {} catch {}
 
         // then
         assertEq(underlying.balanceOf(address(arbitrage)), balance_);
@@ -579,25 +738,54 @@ abstract contract ArbitrageForkTest is ArbitrageTestBase {
     function test_constructor_revertsIfStakingVaultIsZero() public {
         // when / then
         vm.expectRevert(Arbitrage.AddressIsZero.selector);
-        new Arbitrage(IStakingVault(address(0)), MORPHO, beneficiary, keeper, owner, MIN_PROFIT_BPS);
+        new Arbitrage(IStakingVault(address(0)), MORPHO, WETH, beneficiary, keeper, owner, MIN_PROFIT_BPS, TIP_BPS);
     }
 
     function test_constructor_revertsIfMorphoIsZero() public {
         // when / then
         vm.expectRevert(Arbitrage.AddressIsZero.selector);
-        new Arbitrage(stakingVault, IMorpho(address(0)), beneficiary, keeper, owner, MIN_PROFIT_BPS);
+        new Arbitrage(stakingVault, IMorpho(address(0)), WETH, beneficiary, keeper, owner, MIN_PROFIT_BPS, TIP_BPS);
     }
 
     function test_constructor_revertsIfBeneficiaryIsZero() public {
         // when / then
         vm.expectRevert(Arbitrage.AddressIsZero.selector);
-        new Arbitrage(stakingVault, MORPHO, address(0), keeper, owner, MIN_PROFIT_BPS);
+        new Arbitrage(stakingVault, MORPHO, WETH, address(0), keeper, owner, MIN_PROFIT_BPS, TIP_BPS);
     }
 
     function test_constructor_revertsIfKeeperIsZero() public {
         // when / then
         vm.expectRevert(Arbitrage.AddressIsZero.selector);
-        new Arbitrage(stakingVault, MORPHO, beneficiary, address(0), owner, MIN_PROFIT_BPS);
+        new Arbitrage(stakingVault, MORPHO, WETH, beneficiary, address(0), owner, MIN_PROFIT_BPS, TIP_BPS);
+    }
+
+    function test_constructor_revertsIfWethIsZero() public {
+        // when / then
+        vm.expectRevert(Arbitrage.AddressIsZero.selector);
+        new Arbitrage(stakingVault, MORPHO, IWETH(address(0)), beneficiary, keeper, owner, MIN_PROFIT_BPS, TIP_BPS);
+    }
+
+    function test_constructor_revertsIfTipBpsIsAboveMax() public {
+        // when / then
+        vm.expectRevert(abi.encodeWithSelector(Arbitrage.InvalidBps.selector, 10_001));
+        new Arbitrage(stakingVault, MORPHO, WETH, beneficiary, keeper, owner, MIN_PROFIT_BPS, 10_001);
+    }
+
+    function test_updateTipBps_updatesTipBps() public {
+        // when
+        vm.prank(owner);
+        vm.expectEmit(address(arbitrage));
+        emit Arbitrage.TipBpsUpdated(TIP_BPS, 5_000);
+        arbitrage.updateTipBps(5_000);
+
+        // then
+        assertEq(arbitrage.tipBps(), 5_000);
+    }
+
+    function test_updateTipBps_revertsIfAboveMax() public {
+        vm.prank(owner);
+        vm.expectRevert(abi.encodeWithSelector(Arbitrage.InvalidBps.selector, 10_001));
+        arbitrage.updateTipBps(10_001);
     }
 
     function test_addKeeper_addsKeeper() public {
@@ -634,7 +822,7 @@ abstract contract ArbitrageForkTest is ArbitrageTestBase {
     function test_constructor_revertsIfMinProfitBpsIsZero() public {
         // when / then
         vm.expectRevert(abi.encodeWithSelector(Arbitrage.InvalidBps.selector, 0));
-        new Arbitrage(stakingVault, MORPHO, beneficiary, keeper, owner, 0);
+        new Arbitrage(stakingVault, MORPHO, WETH, beneficiary, keeper, owner, 0, TIP_BPS);
     }
 
     function test_updateMinProfitBps_revertsIfZero() public {
@@ -660,11 +848,12 @@ abstract contract ArbitrageForkTest is ArbitrageTestBase {
     }
 
     function test_adminFunctions_revertIfCallerIsNotOwner() public {
-        bytes[5] memory _calls = [
+        bytes[6] memory _calls = [
             abi.encodeCall(Arbitrage.addKeeper, (stranger)),
             abi.encodeCall(Arbitrage.removeKeeper, (keeper)),
             abi.encodeCall(Arbitrage.updateBeneficiary, (stranger)),
             abi.encodeCall(Arbitrage.updateMinProfitBps, (1)),
+            abi.encodeCall(Arbitrage.updateTipBps, (1)),
             abi.encodeCall(Arbitrage.sweep, (underlying, stranger, 0))
         ];
         for (uint256 i; i < _calls.length; ++i) {

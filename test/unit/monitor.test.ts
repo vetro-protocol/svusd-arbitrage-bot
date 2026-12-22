@@ -4,7 +4,7 @@ import {afterEach, describe, expect, it, vi} from "vitest";
 import type {Config} from "../../src/config.js";
 import type {Gateway} from "../../src/gateway.js";
 import {Monitor} from "../../src/monitor.js";
-import {type Product, SVUSD_PRODUCT, sellRoute} from "../../src/products.js";
+import {type Product, profitRoute, SVUSD_PRODUCT, sellRoute} from "../../src/products.js";
 import type {SwapRouter} from "../../src/router.js";
 import type {StakingVault} from "../../src/stakingVault.js";
 import type {Opportunity} from "../../src/types.js";
@@ -49,13 +49,14 @@ function monitorWith(
   return {monitor, router, vault, gateway};
 }
 
-async function evaluate(amountOut: bigint, minProfitBps: number, gasCost: bigint) {
+async function evaluate(amountOut: bigint, minProfitBps: number, gasCost: bigint, tipBps = 0) {
   const {monitor} = monitorWith({amountOut});
   return (await monitor.evaluate(
     "buyAndRedeem",
     1_000n * USDC,
     minProfitBps,
     gasCost,
+    tipBps,
   )) as Opportunity;
 }
 
@@ -80,7 +81,7 @@ describe("Monitor.canExecute mintAndSell", () => {
 describe("Monitor.evaluate mintAndSell", () => {
   it("chains the Gateway, vault and swap quotes, and sells 0.1 bps fewer shares", async () => {
     const {monitor, router, vault, gateway} = monitorWith();
-    const o = await monitor.evaluate("mintAndSell", 900n, 30, 1n);
+    const o = await monitor.evaluate("mintAndSell", 900n, 30, 1n, 0);
 
     expect(gateway.previewDeposit).toHaveBeenCalledWith(SVUSD_PRODUCT.underlying.address, 900n);
     expect(vault.previewDeposit).toHaveBeenCalledWith(1_000_000_000n);
@@ -92,19 +93,19 @@ describe("Monitor.evaluate mintAndSell", () => {
 
   it("returns null when no venue quotes the size", async () => {
     const {monitor} = monitorWith({hasRoute: false});
-    expect(await monitor.evaluate("mintAndSell", 900n, 30, 0n)).toBeNull();
+    expect(await monitor.evaluate("mintAndSell", 900n, 30, 0n, 0)).toBeNull();
   });
 });
 
 describe("Monitor.evaluate", () => {
   it("returns null when no venue quotes the size", async () => {
     const {monitor} = monitorWith({hasRoute: false});
-    expect(await monitor.evaluate("buyAndRedeem", 1_000n * USDC, 30, 0n)).toBeNull();
+    expect(await monitor.evaluate("buyAndRedeem", 1_000n * USDC, 30, 0n, 0)).toBeNull();
   });
 
   it("chains the swap, vault and Gateway quotes", async () => {
     const {monitor, vault, gateway} = monitorWith({amountOut: 1_020n * USDC});
-    await monitor.evaluate("buyAndRedeem", 1_000n * USDC, 30, 0n);
+    await monitor.evaluate("buyAndRedeem", 1_000n * USDC, 30, 0n, 0);
     expect(vault.previewRedeem).toHaveBeenCalledWith(960n);
     expect(gateway.previewRedeem).toHaveBeenCalledWith(SVUSD_PRODUCT.underlying.address, 1_000n);
   });
@@ -125,14 +126,30 @@ describe("Monitor.evaluate", () => {
   it("rounds the floor up, as the contract does", async () => {
     // 3333 * 7 bps = 2.3331, so the floor is 3
     const atFloor = monitorWith({amountOut: 3_336n}).monitor;
-    expect((await atFloor.evaluate("buyAndRedeem", 3_333n, 7, 0n))?.profitable).toBe(true);
+    expect((await atFloor.evaluate("buyAndRedeem", 3_333n, 7, 0n, 0))?.profitable).toBe(true);
     const belowFloor = monitorWith({amountOut: 3_335n}).monitor;
-    expect((await belowFloor.evaluate("buyAndRedeem", 3_333n, 7, 0n))?.profitable).toBe(false);
+    expect((await belowFloor.evaluate("buyAndRedeem", 3_333n, 7, 0n, 0))?.profitable).toBe(false);
   });
 
   it("is not profitable unless it more than pays for gas", async () => {
     expect((await evaluate(1_010n * USDC, 30, 10n * USDC)).profitable).toBe(false);
     expect((await evaluate(1_010n * USDC, 30, 10n * USDC - 1n)).profitable).toBe(true);
+  });
+
+  it("takes the builder's tip out of the net profit", async () => {
+    const o = await evaluate(1_020n * USDC, 30, 1n * USDC, 2_000);
+    expect(o.tip).toBe(4n * USDC);
+    expect(o.netProfit).toBe(15n * USDC);
+    expect(o.profitable).toBe(true);
+  });
+
+  it("is not profitable when the tip and gas take the whole profit", async () => {
+    expect((await evaluate(1_010n * USDC, 30, 5n * USDC, 5_000)).profitable).toBe(false);
+    expect((await evaluate(1_010n * USDC, 30, 5n * USDC - 1n, 5_000)).profitable).toBe(true);
+  });
+
+  it("tips nothing on a loss", async () => {
+    expect((await evaluate(990n * USDC, 0, 0n, 2_000)).tip).toBe(0n);
   });
 
   it("reports a loss", async () => {
@@ -153,7 +170,7 @@ describe("Monitor.currentGasCost", () => {
   }) {
     const round = [1n, opts.ethPrice ?? 2_000n * 10n ** 8n, 0n, opts.updatedAt ?? now(), 1n];
     const client = fakePublicClient({
-      estimateFeesPerGas: vi.fn().mockResolvedValue({maxFeePerGas: opts.gasPrice ?? GWEI}),
+      getBlock: vi.fn().mockResolvedValue({baseFeePerGas: opts.gasPrice ?? GWEI}),
       readContract: vi.fn().mockResolvedValue(round),
     });
     const config = {gasUnits: 1_000_000};
@@ -170,6 +187,11 @@ describe("Monitor.currentGasCost", () => {
     expect(await gasCost({ethPrice: 3_000_000n, product: BTC_PRODUCT})).toBe(3_000n);
   });
 
+  it("prices the base fee, not the max fee", async () => {
+    // 32 gwei is at the cap with headroom, and the keeper pays 32 gwei: 64 USDC
+    expect(await gasCost({gasPrice: 32n * GWEI})).toBe(64n * USDC);
+  });
+
   it("rounds up", async () => {
     expect(await gasCost({gasPrice: 1n})).toBe(1n);
   });
@@ -178,7 +200,8 @@ describe("Monitor.currentGasCost", () => {
     ["the ETH price is not positive", {ethPrice: 0n}],
     ["the gas price is not positive", {gasPrice: 0n}],
     ["the ETH price is stale", {updatedAt: now() - 4n * 3600n}],
-    ["the gas price is above the broadcast cap", {gasPrice: 50n * GWEI}],
+    // 33 gwei base fee + 25% headroom is a max fee above the 40 gwei cap
+    ["the max fee is above the broadcast cap", {gasPrice: 33n * GWEI}],
   ])("returns null when %s", async (_, opts) => {
     expect(await gasCost(opts)).toBeNull();
   });
@@ -186,9 +209,21 @@ describe("Monitor.currentGasCost", () => {
   it("returns null when a read throws", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     const client = fakePublicClient({
-      estimateFeesPerGas: vi.fn().mockRejectedValue(new Error("rpc down")),
+      getBlock: vi.fn().mockRejectedValue(new Error("rpc down")),
     });
     expect(await monitorWith({client}).monitor.currentGasCost()).toBeNull();
+  });
+});
+
+describe("Monitor.quoteProfitSwap", () => {
+  it("quotes the underlying to WETH", async () => {
+    const {monitor, router} = monitorWith();
+    await monitor.quoteProfitSwap(5n * USDC);
+    expect(router.bestSwap).toHaveBeenCalledWith(profitRoute(SVUSD_PRODUCT), 5n * USDC);
+    expect(profitRoute(SVUSD_PRODUCT)).toMatchObject({
+      tokenIn: SVUSD_PRODUCT.underlying.address,
+      tokenOut: SVUSD_PRODUCT.weth,
+    });
   });
 });
 
@@ -203,7 +238,7 @@ describe("Monitor.scan", () => {
       const netProfit = direction === "mintAndSell" ? 5n : 4n;
       return {direction, amountIn, netProfit, grossProfit: 0n} as Opportunity;
     });
-    const out = await monitor.scan(30, 0n);
+    const out = await monitor.scan(30, 0n, 0);
     expect(out.map((o) => [o.direction, o.amountIn])).toEqual([
       ["mintAndSell", 1n],
       ["buyAndRedeem", 1n],
@@ -226,7 +261,7 @@ describe("Monitor.scan refinement", () => {
         const grossProfit = direction === "buyAndRedeem" ? profit(amountIn) : -amountIn / 100n;
         return {direction, amountIn, grossProfit, netProfit: grossProfit} as Opportunity;
       });
-    return {opps: monitor.scan(30, 0n), evaluate};
+    return {opps: monitor.scan(30, 0n, 0), evaluate};
   }
 
   it("zooms in on the peak between the probes", async () => {
@@ -268,7 +303,7 @@ describe("Monitor.scan refinement", () => {
           netProfit: 10_000n - 5n * USDC,
         } as Opportunity;
       });
-    const opps = await monitor.scan(30, 5n * USDC);
+    const opps = await monitor.scan(30, 5n * USDC, 0);
     expect(opps.some((o) => o.refined)).toBe(false);
     expect(evaluate).toHaveBeenCalledTimes(2 * SVUSD_PRODUCT.probeAmounts.length);
   });

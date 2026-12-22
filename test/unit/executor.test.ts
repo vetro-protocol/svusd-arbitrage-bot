@@ -18,11 +18,12 @@ function txPlan(over: Partial<TxPlan> = {}): TxPlan {
   };
 }
 
-/** Executor with a low (1 gwei) gas quote so the gas cap passes unless a test raises it. */
+const baseFee = (fee: bigint) => ({getBlock: vi.fn().mockResolvedValue({baseFeePerGas: fee})});
+
+/** Executor with a low (1 gwei) base fee so the gas cap passes unless a test raises it. */
 function execWith(config: Partial<Config>, account?: Account, clientOver = {}) {
   const client = fakePublicClient({
-    estimateFeesPerGas: vi.fn().mockResolvedValue({maxFeePerGas: 1n * GWEI}),
-    getGasPrice: vi.fn().mockResolvedValue(1n * GWEI),
+    ...baseFee(1n * GWEI),
     waitForTransactionReceipt: vi.fn().mockResolvedValue({status: "success", blockNumber: 123n}),
     ...clientOver,
   });
@@ -39,13 +40,11 @@ describe("Executor.run gates", () => {
     const plan = txPlan();
     expect(await exec.run(plan)).toEqual({status: "skipped-paused"});
     expect(plan.simulate).not.toHaveBeenCalled();
-    expect(client.estimateFeesPerGas).not.toHaveBeenCalled();
+    expect(client.getBlock).not.toHaveBeenCalled();
   });
 
-  it("skips when the gas price is over the cap, without simulating or sending", async () => {
-    const {exec} = execWith({maxGasPriceGwei: 40}, undefined, {
-      estimateFeesPerGas: vi.fn().mockResolvedValue({maxFeePerGas: 50n * GWEI}),
-    });
+  it("skips when the max fee is over the cap, without simulating or sending", async () => {
+    const {exec} = execWith({maxGasPriceGwei: 40}, undefined, baseFee(50n * GWEI));
     const plan = txPlan();
     expect((await exec.run(plan)).status).toBe("skipped-gas-cap");
     expect(plan.simulate).not.toHaveBeenCalled();
@@ -53,19 +52,28 @@ describe("Executor.run gates", () => {
   });
 
   it("passes the gas cap at exact equality", async () => {
-    const {exec} = execWith({maxGasPriceGwei: 1}); // gas quote is exactly 1 gwei
+    // 32 gwei base fee + 25% headroom is exactly 40 gwei
+    const {exec} = execWith({maxGasPriceGwei: 40}, undefined, baseFee(32n * GWEI));
     const out = await exec.run(txPlan());
     expect(out.status).toBe("simulated"); // strict >, so equal is allowed through
   });
 
-  it("falls back to getGasPrice when the RPC omits the 1559 max fee", async () => {
-    const {exec, client} = execWith({maxGasPriceGwei: 40}, undefined, {
-      estimateFeesPerGas: vi.fn().mockResolvedValue({maxFeePerGas: undefined}),
-      getGasPrice: vi.fn().mockResolvedValue(50n * GWEI), // legacy price is over the cap
-    });
-    const out = await exec.run(txPlan());
-    expect(client.getGasPrice).toHaveBeenCalled();
-    expect(out.status).toBe("skipped-gas-cap");
+  it("counts the priority fee against the cap", async () => {
+    const {exec} = execWith(
+      {maxGasPriceGwei: 40, priorityFeeGwei: 1},
+      undefined,
+      baseFee(32n * GWEI),
+    );
+    expect((await exec.run(txPlan())).status).toBe("skipped-gas-cap");
+  });
+
+  it("simulates and sends with zero priority fee and a max fee of base fee plus headroom", async () => {
+    const {exec} = execWith({txMode: "live"}, {address: KEEPER} as Account, baseFee(10n * GWEI));
+    const plan = txPlan();
+    await exec.run(plan);
+    const fees = {baseFee: 10n * GWEI, maxFeePerGas: 12_500_000_000n, maxPriorityFeePerGas: 0n};
+    expect(plan.simulate).toHaveBeenCalledWith(fees);
+    expect(plan.send).toHaveBeenCalledWith(fees);
   });
 
   it("never broadcasts a call that reverts in simulation", async () => {

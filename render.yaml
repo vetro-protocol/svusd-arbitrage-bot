@@ -40,11 +40,16 @@ services:
       # ── Profit / sizing / safety knobs (mirror .env.example) ──
       - key: MIN_PROFIT_BPS
         value: "0"
-      # Gas is priced live (gasPrice * units * ETH price); trades pause if it can't be read.
+      # Gas is priced live ((base fee + priority fee) * units * ETH price); trades pause if it can't be read.
       - key: GAS_UNITS
-        value: "1200000"
+        value: "1500000"
       - key: MAX_GAS_PRICE_GWEI
         value: "40"
+      # The contract tips the builder from the profit, so the keeper pays no priority fee by default.
+      - key: PRIORITY_FEE_GWEI
+        value: "0"
+      - key: BASE_FEE_HEADROOM_BPS
+        value: "2500"
       - key: SLIPPAGE_BPS
         value: "50"
       - key: POLL_INTERVAL_MS

@@ -6,8 +6,9 @@ reserves. If the trade does not make a profit, the transaction reverts.
 
 ## How it works
 
-Each trade borrows USDC from Morpho (no fee), repays it, and sends the profit to the beneficiary. Each
-tick, the bot quotes both directions:
+Each trade borrows USDC from Morpho (no fee) and repays it. Then it swaps the profit to WETH, tips `tipBps` of it in
+ETH to the block builder (`block.coinbase`), and sends the rest to the beneficiary. Each tick, the bot quotes both
+directions:
 
 | sVUSD price | Function | Steps |
 | --- | --- | --- |
@@ -20,6 +21,10 @@ tick, the bot quotes both directions:
   can `sweep` it. Vault yield changes the number of shares that a deposit mints, so the bot cannot know
   the exact number before it sends the transaction.
 - The sVUSD pool is thin, so price impact limits the trade size.
+- **Gas:** the builder is paid from the profit, so transactions carry a priority fee of 0 and a max fee just above
+  the base fee. The keeper needs ETH only for the base fee of one transaction.
+- **Profit swap:** the bot builds the USDC → WETH calldata (Curve tricryptoUSDC, or an aggregator when enabled)
+  for the contract's minimum profit. The small extra profit above that goes to the beneficiary in USDC.
 
 ## Contract
 
@@ -27,9 +32,9 @@ tick, the bot quotes both directions:
 svetBTC). Deploy one instance for each vault. It is immutable.
 
 - **Keeper:** can only trade. Each trade must make at least `minProfitBps`, which cannot be 0.
-- **Owner:** controls keepers, beneficiary, `minProfitBps` and `sweep`.
-- **Swaps** are calldata that the keeper supplies. They cannot target the vault, the pegged token, the
-  underlying, the Gateway, Morpho or the contract itself.
+- **Owner:** controls keepers, beneficiary, `minProfitBps`, `tipBps` and `sweep`.
+- **Swaps** (the trade and the profit swap) are calldata that the keeper supplies. They cannot target the vault,
+  the pegged token, the underlying, the Gateway, Morpho, WETH or the contract itself.
 
 **Risk to know:** the contract can skip the vault cooldown. A stolen keeper key can use a hostile swap
 target to sell its own sVUSD to the contract, and so skip the cooldown too. It must pay at least

@@ -9,6 +9,9 @@ const KNOBS = [
   "PRIVATE_KEY",
   "ARBITRAGE_ADDRESS",
   "MIN_PROFIT_BPS",
+  "TIP_BPS",
+  "PRIORITY_FEE_GWEI",
+  "BASE_FEE_HEADROOM_BPS",
   "GAS_UNITS",
   "MAX_GAS_PRICE_GWEI",
   "POLL_INTERVAL_MS",
@@ -44,8 +47,26 @@ describe("loadConfig defaults", () => {
     expect(c.maxGasPriceGwei).toBe(40);
     expect(c.slippageBps).toBe(50);
     expect(c.port).toBe(10_000);
-    expect(c.gasUnits).toBe(1_200_000);
+    expect(c.gasUnits).toBe(1_500_000);
     expect(c.enableAggregators).toBe(false);
+    expect(c.tipBps).toBe(2000);
+    expect(c.priorityFeeGwei).toBe(0);
+    expect(c.baseFeeHeadroomBps).toBe(2500);
+  });
+});
+
+describe("loadConfig fees and tip", () => {
+  it("accepts a fractional priority fee", () => {
+    expect(loadWith({PRIORITY_FEE_GWEI: "0.05"}).priorityFeeGwei).toBe(0.05);
+  });
+
+  it.each([
+    ["PRIORITY_FEE_GWEI", "-1"],
+    ["PRIORITY_FEE_GWEI", "11"],
+    ["TIP_BPS", "10001"],
+    ["BASE_FEE_HEADROOM_BPS", "10001"],
+  ])("rejects %s=%s", (key, value) => {
+    expect(() => loadWith({[key]: value})).toThrow(key);
   });
 });
 

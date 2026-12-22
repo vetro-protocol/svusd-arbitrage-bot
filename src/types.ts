@@ -17,7 +17,9 @@ export interface Opportunity {
   grossProfit: bigint;
   /** Gross profit in bps of size (display only). */
   grossSpreadBps: number;
-  /** Profit after gas. */
+  /** The builder's tip: `tipBps` of the gross profit, paid by the contract in ETH. */
+  tip: bigint;
+  /** Profit after the tip and gas. */
   netProfit: bigint;
   /** True when the contract would accept the trade and it pays for its gas. */
   profitable: boolean;

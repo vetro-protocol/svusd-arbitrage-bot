@@ -42,10 +42,12 @@ const RPC = process.env.ANVIL_RPC ?? "http://127.0.0.1:8546";
 const OWNER_KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80" as const;
 const KEEPER_KEY = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d" as const;
 const BENEFICIARY: Address = "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC";
+/** Block builder (`block.coinbase`), which the contract tips. */
+const BUILDER: Address = "0x00000000000000000000000000000000B0110e12";
 
 const MORPHO: Address = "0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb";
-const GOVERNOR: Address = "0x6649Ddb5c7e52348b73c8bBdD2A1cbA630b7AaEA";
 const MIN_PROFIT_BPS = 30n;
+const TIP_BPS = 2_000n;
 /** Size of the pool trade that moves the sVUSD price. */
 const PRICE_PUSH = parseEther("5000");
 /** ERC-7201 slot of OpenZeppelin's ERC20Upgradeable `_balances` (sVUSD). */
@@ -60,7 +62,6 @@ const publicClient = createPublicClient({chain: mainnet, transport: http(RPC), b
 const testClient = createTestClient({chain: mainnet, mode: "anvil", transport: http(RPC)});
 const ownerWallet = createWalletClient({account: owner, chain: mainnet, transport: http(RPC)});
 const keeperWallet = createWalletClient({account: keeper, chain: mainnet, transport: http(RPC)});
-const governorWallet = createWalletClient({account: GOVERNOR, chain: mainnet, transport: http(RPC)});
 
 const ABI = parseAbi([
   "function balanceOf(address) view returns (uint256)",
@@ -68,6 +69,7 @@ const ABI = parseAbi([
   "function exchange(int128 i, int128 j, uint256 dx, uint256 minDy) returns (uint256)",
   "function updateInstantWithdrawWhitelist(address account, bool status)",
   "function addToInstantRedeemWhitelist(address account)",
+  "function owner() view returns (address)",
 ]);
 
 let failures = 0;
@@ -94,6 +96,10 @@ function underlyingOf(holder: Address): Promise<bigint> {
   });
 }
 
+function wethOf(holder: Address): Promise<bigint> {
+  return publicClient.readContract({address: product.weth, abi: ABI, functionName: "balanceOf", args: [holder]});
+}
+
 function makeConfig(over: Partial<Config>): Config {
   return {
     rpcUrl: RPC,
@@ -103,8 +109,11 @@ function makeConfig(over: Partial<Config>): Config {
     arbitrageAddress: undefined,
     slippageBps: 50,
     minProfitBps: 0,
+    tipBps: Number(TIP_BPS),
     gasUnits: 1_000_000,
     maxGasPriceGwei: 1_000_000,
+    priorityFeeGwei: 0,
+    baseFeeHeadroomBps: 2_500,
     pollIntervalMs: 0,
     port: 0,
     healthStaleMs: 0,
@@ -120,7 +129,16 @@ async function deploy(): Promise<Address> {
   const hash = await ownerWallet.deployContract({
     abi: artifact.abi as Abi,
     bytecode: artifact.bytecode.object as `0x${string}`,
-    args: [product.stakingVault, MORPHO, BENEFICIARY, keeper.address, owner.address, MIN_PROFIT_BPS],
+    args: [
+      product.stakingVault,
+      MORPHO,
+      product.weth,
+      BENEFICIARY,
+      keeper.address,
+      owner.address,
+      MIN_PROFIT_BPS,
+      TIP_BPS,
+    ],
   });
   const {contractAddress} = await mined(hash);
   if (!contractAddress) throw new Error("deploy: no contract address in receipt");
@@ -128,8 +146,15 @@ async function deploy(): Promise<Address> {
 }
 
 async function whitelist(account: Address): Promise<void> {
-  await testClient.impersonateAccount({address: GOVERNOR});
-  await testClient.setBalance({address: GOVERNOR, value: parseEther("1")});
+  // Read on-chain, so that the rehearsal keeps working when ownership moves.
+  const governor = await publicClient.readContract({
+    address: product.stakingVault,
+    abi: ABI,
+    functionName: "owner",
+  });
+  await testClient.impersonateAccount({address: governor});
+  await testClient.setBalance({address: governor, value: parseEther("1")});
+  const governorWallet = createWalletClient({account: governor, chain: mainnet, transport: http(RPC)});
   await mined(
     await governorWallet.writeContract({
       address: product.stakingVault,
@@ -188,6 +213,8 @@ async function main() {
   const arb = new Arbitrage(arbAddress, publicClient, keeperWallet, keeper);
   check("keeper enrolled", await arb.isKeeper(keeper.address));
   check("floor set", (await arb.minProfitBps()) === MIN_PROFIT_BPS);
+  check("tip set", (await arb.tipBps()) === TIP_BPS);
+  await testClient.setCoinbase({address: BUILDER});
 
   // A send that throws proves the gate short-circuited before broadcast.
   section("executor safety gates");
@@ -211,21 +238,45 @@ async function main() {
   const jobs = new Jobs(cfg, product, arb, new Executor(cfg, publicClient, keeper), monitor);
   const [{tokenOut: crvUsd}, {i: crvUsdIndex, j: svusdIndex}] = product.buyHops;
 
-  /** Find the best trade and let the bot execute it. Returns the profit. */
-  const trade = async (direction: Direction): Promise<bigint> => {
-    const before = await underlyingOf(BENEFICIARY);
-    const opps = await monitor.scan(Number(MIN_PROFIT_BPS), 0n);
+  interface Payout {
+    weth: bigint;
+    underlying: bigint;
+    tip: bigint;
+  }
+  const payoutState = async (): Promise<Payout> => ({
+    weth: await wethOf(BENEFICIARY),
+    underlying: await underlyingOf(BENEFICIARY),
+    tip: await publicClient.getBalance({address: BUILDER}),
+  });
+
+  /** Find the best trade and let the bot execute it. Returns what the beneficiary and the builder got. */
+  const trade = async (direction: Direction): Promise<Payout> => {
+    const before = await payoutState();
+    const opps = await monitor.scan(Number(MIN_PROFIT_BPS), 0n, Number(TIP_BPS));
     check(`${direction} found`, opps[0]?.profitable && opps[0].direction === direction, `${opps[0]?.grossSpreadBps} bps`);
-    await jobs.execute(opps, Number(MIN_PROFIT_BPS), 0n);
-    return (await underlyingOf(BENEFICIARY)) - before;
+    await jobs.execute(opps, Number(MIN_PROFIT_BPS), 0n, Number(TIP_BPS));
+    const after = await payoutState();
+    return {
+      weth: after.weth - before.weth,
+      underlying: after.underlying - before.underlying,
+      tip: after.tip - before.tip,
+    };
   };
-  const checkProfit = async (profit: bigint) => {
+  const checkProfit = async ({weth, underlying, tip}: Payout) => {
     const {decimals, symbol} = product.underlying;
-    check("profit sent to beneficiary", profit > 0n, `${formatUnits(profit, decimals)} ${symbol}`);
+    check("profit sent to beneficiary in WETH", weth > 0n, `${formatUnits(weth, 18)} WETH`);
+    console.log(`  unswapped profit: ${formatUnits(underlying, decimals)} ${symbol}`);
+    check("builder tipped from the profit", tip > 0n, `${formatUnits(tip, 18)} ETH`);
+    // The tip is TIP_BPS of the WETH output, the beneficiary gets the rest (to rounding).
+    const expectedTip = ((weth + tip) * TIP_BPS) / 10_000n;
+    check("tip is tipBps of the WETH output", tip === expectedTip, `${tip} vs ${expectedTip}`);
     check("contract holds no underlying", (await underlyingOf(arbAddress)) === 0n);
+    check("contract holds no WETH or ETH", (await wethOf(arbAddress)) === 0n && (await publicClient.getBalance({address: arbAddress})) === 0n);
     const {transactions} = await publicClient.getBlock();
-    const {gasUsed} = await publicClient.getTransactionReceipt({hash: transactions[0]});
-    console.log(`  gas used: ${gasUsed}`);
+    const receipt = await publicClient.getTransactionReceipt({hash: transactions[0]});
+    const tx = await publicClient.getTransaction({hash: transactions[0]});
+    check("keeper paid no priority fee", tx.maxPriorityFeePerGas === 0n, `${tx.maxPriorityFeePerGas}`);
+    console.log(`  gas used: ${receipt.gasUsed}, keeper paid ${formatUnits(receipt.gasUsed * receipt.effectiveGasPrice, 18)} ETH`);
   };
 
   section("mint and sell (no whitelist)");
@@ -240,7 +291,7 @@ async function main() {
     crvUsdIndex,
     PRICE_PUSH * 2n,
   );
-  check("no trade before whitelisting", (await trade("buyAndRedeem")) === 0n);
+  check("no trade before whitelisting", (await trade("buyAndRedeem")).weth === 0n);
   await whitelist(arbAddress);
   await checkProfit(await trade("buyAndRedeem"));
 

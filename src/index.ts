@@ -34,12 +34,16 @@ const ts = () => new Date().toISOString().slice(11, 19);
 /** Human-readable underlying amount. */
 const units = (raw: bigint) => formatUnits(raw, product.underlying.decimals);
 
-function banner(mode: string, cfg: ReturnType<typeof loadConfig>, floor: string) {
+function banner(mode: string, cfg: ReturnType<typeof loadConfig>, floor: string, tip: string) {
   console.log("──────────────────────────────────────────────────────────────");
   console.log("  Vetro Arbitrage Bot");
   console.log(`  Product:     ${product.name} ↔ ${product.underlying.symbol}`);
   console.log(`  Mode:        ${mode}`);
   console.log(`  Floor:       ${floor}`);
+  console.log(`  Builder tip: ${tip}`);
+  console.log(
+    `  Fees:        priority ${cfg.priorityFeeGwei} gwei, max = base fee + ${cfg.baseFeeHeadroomBps} bps`,
+  );
   console.log(`  Slippage:    ${cfg.slippageBps} bps`);
   console.log("  Broadcast:   Flashbots Protect (private)");
   const venues = ["curve", ...buildAggregators(cfg).map((a) => a.name)];
@@ -59,7 +63,7 @@ function fmt(o: Opportunity): string {
   return (
     `${flag} ${o.direction.padEnd(12)}${tag} ${units(o.amountIn)}→${units(o.amountOut)} ${product.underlying.symbol} ` +
     `| profit ${units(o.grossProfit)} gross (${o.grossSpreadBps.toFixed(1)} bps) ` +
-    `→ ${units(o.netProfit)} after gas`
+    `- ${units(o.tip)} tip → ${units(o.netProfit)} after gas`
   );
 }
 
@@ -131,14 +135,16 @@ async function main() {
     : "DRY-RUN (monitor-only)";
   // The gate ignores the env floor whenever a contract is wired.
   let floor = `${cfg.minProfitBps} bps (env; no contract set)`;
+  let tip = `${cfg.tipBps} bps of profit (env; no contract set)`;
   if (arb) {
     try {
       floor = `${Number(await arb.minProfitBps())} bps (on-chain)`;
+      tip = `${Number(await arb.tipBps())} bps of profit (on-chain)`;
     } catch {
-      floor = "unknown (on-chain read failed; no scan until it works)";
+      floor = tip = "unknown (on-chain read failed; no scan until it works)";
     }
   }
-  banner(mode, cfg, floor);
+  banner(mode, cfg, floor, tip);
 
   const health = new Health(mode, cfg.txMode, cfg.paused, cfg.healthStaleMs);
   startHealthServer(health, cfg.port);
@@ -157,14 +163,16 @@ async function main() {
       }
       console.log(`  gas: ~${units(gasCost)} ${product.underlying.symbol}/trade (live)`);
 
-      const minProfitBps = arb ? Number(await arb.minProfitBps()) : cfg.minProfitBps;
-      const opps = await monitor.scan(minProfitBps, gasCost);
+      const [minProfitBps, tipBps] = arb
+        ? (await Promise.all([arb.minProfitBps(), arb.tipBps()])).map(Number)
+        : [cfg.minProfitBps, cfg.tipBps];
+      const opps = await monitor.scan(minProfitBps, gasCost, tipBps);
       if (!opps.length) console.log("  no quotable opportunities this tick");
       // Every probe, plus only the best refined size of each direction (opps is best first).
       const bestRefined = DIRECTIONS.map((d) => opps.find((o) => o.refined && o.direction === d));
       for (const o of opps) if (!o.refined || bestRefined.includes(o)) console.log(`  ${fmt(o)}`);
 
-      await jobs?.execute(opps, minProfitBps, gasCost);
+      await jobs?.execute(opps, minProfitBps, gasCost, tipBps);
     } catch (e) {
       const msg = errorText(e);
       console.error(`[${ts()}] tick error:`, msg);

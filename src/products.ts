@@ -29,6 +29,10 @@ export interface Product {
   underlying: {address: Address; symbol: string; decimals: number};
   /** Curve route from the underlying to the staked token. */
   buyHops: CurveHop[];
+  /** Wrapped ether, which the contract swaps the profit to before it tips the builder. */
+  weth: Address;
+  /** Curve route from the underlying to WETH, for the profit swap. Aggregators may beat it. */
+  profitHops: CurveHop[];
   /** Chainlink price of ETH in the underlying's unit of account (8 decimals), to price gas. */
   ethPriceFeed: Address;
   /**
@@ -47,10 +51,16 @@ const USDC = {
 } as const;
 const CRVUSD: Address = "0xf939E0A03FB07F59A73314E73794Be0E57ac1b4E";
 const SVUSD: Address = "0x476310E34D2810f7d79C43A74E4D79405bd7a925";
+const WETH: Address = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2";
 
 /** Underlying -> staked token. */
 export function buyRoute({underlying, stakingVault, buyHops}: Product): SwapRoute {
   return {tokenIn: underlying.address, tokenOut: stakingVault, hops: buyHops};
+}
+
+/** Underlying -> WETH: the profit swap. */
+export function profitRoute({underlying, weth, profitHops}: Product): SwapRoute {
+  return {tokenIn: underlying.address, tokenOut: weth, hops: profitHops};
 }
 
 /** Staked token -> underlying: the buy route in reverse. */
@@ -84,6 +94,18 @@ export const SVUSD_PRODUCT: Product = {
       swapType: 1,
       poolType: 1,
       nCoins: 2,
+    },
+  ],
+  weth: WETH,
+  profitHops: [
+    {
+      pool: "0x7F86Bf177Dd4F3494b841a37e810A34dD56c829B", // tricryptoUSDC: USDC/WBTC/WETH
+      i: 0,
+      j: 2,
+      tokenOut: WETH,
+      swapType: 1,
+      poolType: 30, // tricrypto-ng
+      nCoins: 3,
     },
   ],
   ethPriceFeed: "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419", // ETH/USD

@@ -16,8 +16,8 @@ The new bot cannot settle the positions of the old contract
 
 | Role | Who | Powers |
 | --- | --- | --- |
-| `OWNER` | a Safe | `sweep`, `addKeeper`/`removeKeeper`, `updateBeneficiary`, `updateMinProfitBps` |
-| `BENEFICIARY` | a Safe | receives the profit |
+| `OWNER` | a Safe | `sweep`, `addKeeper`/`removeKeeper`, `updateBeneficiary`, `updateMinProfitBps`, `updateTipBps` |
+| `BENEFICIARY` | a Safe | receives the profit, in WETH (plus a little unswapped underlying) |
 | `KEEPER` | the bot's hot EOA | `buyAndRedeem` and `mintAndSell` only |
 | deployer | an EOA with gas | none |
 
@@ -32,6 +32,7 @@ npm run typecheck && npm test && npm run rehearse
 export STAKING_VAULT=0x476310E34D2810f7d79C43A74E4D79405bd7a925   # sVUSD
 export BENEFICIARY=0x... KEEPER=0x... OWNER=0x...
 export DEPLOY_MIN_PROFIT_BPS=30   # must be > 0 (the contract rejects 0)
+export DEPLOY_TIP_BPS=2000        # share of the profit tipped to the builder, 0-10000 (default 2000)
 forge script script/Deploy.s.sol:Deploy --rpc-url "$ETHEREUM_RPC_URL"
 ```
 
@@ -57,11 +58,17 @@ forge script script/Deploy.s.sol:Deploy --rpc-url "$ETHEREUM_RPC_URL" \
 
 1. Set `ARBITRAGE_ADDRESS` in `src/constants.ts` and commit it. Remove any old `ARBITRAGE_ADDRESS` override
    in Render. The bot refuses to start if the contract's `stakingVault()` is not the product's vault.
-2. Send ETH to the keeper for gas.
+2. Send ETH to the keeper for gas. The keeper pays only the base fee, because the contract tips the builder from
+   the profit. Its balance must still cover one transaction's `gas limit × max fee`: about
+   `GAS_UNITS × 1.25 (gas limit margin) × MAX_GAS_PRICE_GWEI`. That is about 0.075 ETH at 1.5M gas and 40 gwei.
+   Each trade spends only `gas used × base fee`, so top up now and then.
 3. Run with `PRIVATE_KEY` set and `TX_MODE=dry-run`. Watch at least one tick.
 4. Set `TX_MODE=live`.
 
 Live trades are always sent privately through Flashbots Protect (mainnet only); there is no public-mempool path.
+They carry a priority fee of 0 (`PRIORITY_FEE_GWEI`): the builder is paid by the contract's `tipBps` transfer to
+`block.coinbase`. If trades are not included, raise `tipBps` (`updateTipBps`, owner) or set a small
+`PRIORITY_FEE_GWEI`.
 
 The bot is quiet when there is no profitable trade. This is correct.
 

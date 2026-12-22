@@ -1,8 +1,8 @@
 import {type Address, formatUnits, type PublicClient, parseAbi} from "viem";
 import type {Config} from "./config.js";
-import {perGasWei} from "./gas.js";
+import {txFees} from "./gas.js";
 import type {Gateway} from "./gateway.js";
-import {buyRoute, type Product, sellRoute} from "./products.js";
+import {buyRoute, type Product, profitRoute, sellRoute} from "./products.js";
 import {errorText} from "./redact.js";
 import type {SwapPlan, SwapRouter} from "./router.js";
 import type {StakingVault} from "./stakingVault.js";
@@ -16,7 +16,7 @@ const ETH_DECIMALS = 18;
 /** Reject an ETH price older than this; well past the feed's ~1h heartbeat. */
 const MAX_PRICE_AGE_S = 3 * 3600;
 
-function ceilDiv(a: bigint, b: bigint): bigint {
+export function ceilDiv(a: bigint, b: bigint): bigint {
   return (a + b - 1n) / b;
 }
 
@@ -53,13 +53,14 @@ export class Monitor {
   }
 
   /**
-   * Live gas cost of a trade in underlying base units: `gasPrice * gasUnits * ETH price`. Returns
-   * null when it can't be priced safely, which pauses trades. No guessed static fallback.
+   * Live gas cost of a trade in underlying base units: `(baseFee + priorityFee) * gasUnits * ETH price`, what
+   * the keeper actually pays (the builder's tip comes out of the profit). Returns null when it can't be priced
+   * safely, which pauses trades. No guessed static fallback.
    */
   async currentGasCost(): Promise<bigint | null> {
     try {
-      const [gasPriceWei, round] = await Promise.all([
-        perGasWei(this.publicClient),
+      const [fees, round] = await Promise.all([
+        txFees(this.publicClient, this.config),
         this.publicClient.readContract({
           address: this.product.ethPriceFeed,
           abi: PRICE_FEED_ABI,
@@ -67,9 +68,10 @@ export class Monitor {
         }),
       ]);
       const [, ethPrice, , updatedAt] = round;
+      const gasPriceWei = fees.baseFee + fees.maxPriorityFeePerGas;
       if (gasPriceWei <= 0n || ethPrice <= 0n) return null;
       // Mirror the executor's broadcast cap so the two never disagree on what's actionable.
-      if (gasPriceWei > BigInt(this.config.maxGasPriceGwei) * 1_000_000_000n) return null;
+      if (fees.maxFeePerGas > BigInt(this.config.maxGasPriceGwei) * 1_000_000_000n) return null;
       const ageS = Math.floor(Date.now() / 1000) - Number(updatedAt);
       if (ageS > MAX_PRICE_AGE_S) return null;
 
@@ -89,6 +91,7 @@ export class Monitor {
     amountIn: bigint,
     minProfitBps: number,
     gasCost: bigint,
+    tipBps: number,
   ): Promise<Opportunity | null> {
     const quote = await (direction === "buyAndRedeem"
       ? this.quoteBuyAndRedeem(amountIn)
@@ -97,7 +100,9 @@ export class Monitor {
     const {plan, amountOut} = quote;
 
     const grossProfit = amountOut - amountIn;
-    const netProfit = grossProfit - gasCost;
+    // The contract tips in WETH after the profit swap; its price impact on a profit-sized swap is ignored.
+    const tip = grossProfit > 0n ? (grossProfit * BigInt(tipBps)) / 10_000n : 0n;
+    const netProfit = grossProfit - tip - gasCost;
     // Mirror the contract's floor exactly, so that we never flag a trade it would reject.
     const contractFloor = ceilDiv(amountIn * BigInt(minProfitBps), 10_000n);
 
@@ -107,10 +112,16 @@ export class Monitor {
       amountOut,
       grossProfit,
       grossSpreadBps: Number((grossProfit * 1_000_000n) / amountIn) / 100,
+      tip,
       netProfit,
       profitable: grossProfit >= contractFloor && netProfit > 0n,
       plan,
     };
+  }
+
+  /** Best venue to swap `amountIn` of the profit to WETH. */
+  quoteProfitSwap(amountIn: bigint): Promise<SwapPlan | null> {
+    return this.router.bestSwap(profitRoute(this.product), amountIn);
   }
 
   private async quoteBuyAndRedeem(amountIn: bigint): Promise<Quote | null> {
@@ -131,11 +142,11 @@ export class Monitor {
 
   /**
    * Evaluate every probe size in both directions, then zoom in on the most profitable size of each
-   * direction where some probe pays for its gas. Highest net profit first.
+   * direction where some probe pays for its tip and gas. Highest net profit first.
    */
-  async scan(minProfitBps: number, gasCost: bigint): Promise<Opportunity[]> {
+  async scan(minProfitBps: number, gasCost: bigint, tipBps: number): Promise<Opportunity[]> {
     const evalAt: Evaluator = (direction, amountIn) =>
-      this.evaluate(direction, amountIn, minProfitBps, gasCost).catch((e) => {
+      this.evaluate(direction, amountIn, minProfitBps, gasCost, tipBps).catch((e) => {
         const size = formatUnits(amountIn, this.product.underlying.decimals);
         console.warn(`  probe ${direction} ${size}: quote failed: ${errorText(e)}`);
         return null;

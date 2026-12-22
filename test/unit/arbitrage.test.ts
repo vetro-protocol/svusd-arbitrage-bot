@@ -4,6 +4,7 @@
 import type {Account, PublicClient, WalletClient} from "viem";
 import {describe, expect, it, vi} from "vitest";
 import {Arbitrage} from "../../src/arbitrage.js";
+import type {TxFees} from "../../src/gas.js";
 import type {Swap} from "../../src/swapBuilder.js";
 import {DIRECTIONS} from "../../src/types.js";
 import {ARB, KEEPER, RECEIVER} from "./helpers.js";
@@ -14,6 +15,8 @@ const SWAP: Swap = {
   swapCalldata: "0x",
   minAmountOut: 1n,
 };
+const PROFIT_SWAP: Swap = {...SWAP, minAmountOut: 2n};
+const FEES: TxFees = {baseFee: 10n, maxFeePerGas: 13n, maxPriorityFeePerGas: 0n};
 
 function arbWith(
   opts: {
@@ -48,6 +51,12 @@ describe("Arbitrage reads", () => {
     );
   });
 
+  it("tipBps passes through", async () => {
+    const {arb, readContract} = arbWith({readValue: 2_000n});
+    expect(await arb.tipBps()).toBe(2_000n);
+    expect(readContract).toHaveBeenCalledWith(expect.objectContaining({functionName: "tipBps"}));
+  });
+
   it("minProfitBps passes through", async () => {
     const {arb, readContract} = arbWith({readValue: 30n});
     expect(await arb.minProfitBps()).toBe(30n);
@@ -68,11 +77,11 @@ describe("Arbitrage reads", () => {
 describe("Arbitrage writes", () => {
   it.each(DIRECTIONS)("execute(%s).simulate calls that contract function", async (direction) => {
     const {arb, simulateContract} = arbWith();
-    await arb.execute(direction, RECEIVER, 1_000n, SWAP, 5n).simulate();
+    await arb.execute(direction, RECEIVER, 1_000n, SWAP, 5n, PROFIT_SWAP).simulate(FEES);
     expect(simulateContract).toHaveBeenCalledWith(
       expect.objectContaining({
         functionName: direction,
-        args: [RECEIVER, 1_000n, SWAP, 5n],
+        args: [RECEIVER, 1_000n, SWAP, 5n, PROFIT_SWAP],
         account: {address: KEEPER},
       }),
     );
@@ -83,15 +92,17 @@ describe("Arbitrage writes", () => {
       hasWallet: true,
       simulateReturn: {request: {tag: "built"}},
     });
-    expect(await arb.execute("buyAndRedeem", RECEIVER, 1_000n, SWAP, 5n).send()).toBe("0xhash");
+    expect(
+      await arb.execute("buyAndRedeem", RECEIVER, 1_000n, SWAP, 5n, PROFIT_SWAP).send(FEES),
+    ).toBe("0xhash");
     expect(writeContract).toHaveBeenCalledWith({tag: "built"});
   });
 
   it("send refuses without a wallet client (read-only mode)", async () => {
     const {arb} = arbWith({hasWallet: false});
-    await expect(arb.execute("buyAndRedeem", RECEIVER, 1_000n, SWAP, 5n).send()).rejects.toThrow(
-      "no wallet client",
-    );
+    await expect(
+      arb.execute("buyAndRedeem", RECEIVER, 1_000n, SWAP, 5n, PROFIT_SWAP).send(FEES),
+    ).rejects.toThrow("no wallet client");
   });
 
   it("simulates and sends at one shared gas limit, estimate plus margin", async () => {
@@ -100,23 +111,29 @@ describe("Arbitrage writes", () => {
       gasEstimate: 100_000n,
       simulateReturn: {request: {tag: "built"}},
     });
-    const plan = arb.execute("buyAndRedeem", RECEIVER, 1_000n, SWAP, 5n);
-    await plan.simulate();
-    await plan.send();
+    const plan = arb.execute("buyAndRedeem", RECEIVER, 1_000n, SWAP, 5n, PROFIT_SWAP);
+    await plan.simulate(FEES);
+    await plan.send(FEES);
 
-    // A simulation that does not carry the broadcast's limit cannot rule out an out-of-gas.
+    // A simulation that does not carry the broadcast's limit and fees cannot rule out an out-of-gas,
+    // or a keeper balance too low for them.
     const limit = 125_000n; // 100k estimate + 25% margin
+    expect(simulateContract).toHaveBeenCalledTimes(2);
     for (const call of simulateContract.mock.calls)
-      expect(call[0]).toEqual(expect.objectContaining({gas: limit}));
+      expect(call[0]).toEqual(
+        expect.objectContaining({gas: limit, maxFeePerGas: 13n, maxPriorityFeePerGas: 0n}),
+      );
     expect(writeContract).toHaveBeenCalledWith({tag: "built"});
     // Estimated once for the pair, not once per leg.
     expect(estimateContractGas).toHaveBeenCalledTimes(1);
   });
 
-  it("omits the gas limit in read-only mode rather than estimating", async () => {
+  it("omits the gas limit and fees in read-only mode rather than estimating", async () => {
     const {arb, simulateContract, estimateContractGas} = arbWith({hasWallet: false});
-    await arb.execute("buyAndRedeem", RECEIVER, 1_000n, SWAP, 5n).simulate();
+    await arb.execute("buyAndRedeem", RECEIVER, 1_000n, SWAP, 5n, PROFIT_SWAP).simulate(FEES);
     expect(estimateContractGas).not.toHaveBeenCalled();
-    expect(simulateContract).toHaveBeenCalledWith(expect.objectContaining({gas: undefined}));
+    const [call] = simulateContract.mock.calls[0];
+    expect(call).not.toHaveProperty("gas");
+    expect(call).not.toHaveProperty("maxFeePerGas");
   });
 });

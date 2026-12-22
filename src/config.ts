@@ -22,9 +22,19 @@ export interface Config {
    * contract, the bot reads its `minProfitBps` each tick, and does not scan if that read fails.
    */
   minProfitBps: number;
+  /**
+   * Share of the profit the contract tips to the builder (bps), used only when no contract address is set. With a
+   * contract, the bot reads its `tipBps` each tick.
+   */
+  tipBps: number;
   /** Measured gas units for one trade; the live gas cost scales it. */
   gasUnits: number;
+  /** Cap on the max fee per gas the keeper may pay. */
   maxGasPriceGwei: number;
+  /** Priority fee of a trade. The contract tips the builder from the profit, so it is 0 by default. */
+  priorityFeeGwei: number;
+  /** Max fee per gas above the latest base fee, in bps. The keeper's balance must cover gas limit x max fee. */
+  baseFeeHeadroomBps: number;
 
   pollIntervalMs: number;
 
@@ -78,9 +88,14 @@ const EnvSchema = z
     ),
     ARBITRAGE_ADDRESS: z.preprocess(emptyToUndefined, z.string().trim().optional()),
     MIN_PROFIT_BPS: bpsEnv(0),
+    TIP_BPS: bpsEnv(2000),
     // Measured on a mainnet fork (npm run rehearse).
-    GAS_UNITS: intEnv(1_200_000),
+    GAS_UNITS: intEnv(1_500_000),
     MAX_GAS_PRICE_GWEI: intEnv(40),
+    // Fractional gwei is fine (e.g. 0.05), capped so a fat-finger can't burn the keeper's float.
+    PRIORITY_FEE_GWEI: z.preprocess(emptyToUndefined, z.coerce.number().min(0).max(10).default(0)),
+    // 2500 bps covers two blocks of maximal base fee growth (+12.5% each).
+    BASE_FEE_HEADROOM_BPS: bpsEnv(2500),
     POLL_INTERVAL_MS: intEnv(15_000),
     PORT: intEnv(10000),
     HEALTH_STALE_MS: z.preprocess(emptyToUndefined, z.coerce.number().int().positive().optional()),
@@ -125,8 +140,11 @@ export function loadConfig(): Config {
     arbitrageAddress: resolveArbitrageAddress(env.ARBITRAGE_ADDRESS),
     slippageBps: env.SLIPPAGE_BPS,
     minProfitBps: env.MIN_PROFIT_BPS,
+    tipBps: env.TIP_BPS,
     gasUnits: env.GAS_UNITS,
     maxGasPriceGwei: env.MAX_GAS_PRICE_GWEI,
+    priorityFeeGwei: env.PRIORITY_FEE_GWEI,
+    baseFeeHeadroomBps: env.BASE_FEE_HEADROOM_BPS,
     pollIntervalMs: env.POLL_INTERVAL_MS,
     port: env.PORT,
     healthStaleMs: env.HEALTH_STALE_MS ?? Math.max(env.POLL_INTERVAL_MS * 5, MIN_HEALTH_STALE_MS),
