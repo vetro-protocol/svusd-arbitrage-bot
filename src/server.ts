@@ -11,10 +11,11 @@ export interface HealthSnapshot {
   mode: string;
   txMode: string;
   paused: boolean;
+  /** Products the loop ticks, in order. */
+  products: string[];
   uptimeSec: number;
   lastTickAt: string | null;
   ticks: number;
-  openPositions: number | null;
   lastError: string | null;
 }
 
@@ -24,13 +25,13 @@ export class Health {
   private lastTickAt: number | null = null;
   private ticks = 0;
   private lastError: string | null = null;
-  private openPositions: number | null = null;
 
   constructor(
     private readonly mode: string,
     private readonly txMode: string,
     private readonly paused: boolean,
     private readonly staleMs: number,
+    private readonly products: string[] = [],
   ) {}
 
   /** Reset the freshness clock so the tick has a full window to complete. */
@@ -38,12 +39,11 @@ export class Health {
     this.lastActivityAt = Date.now();
   }
 
-  tickEnd(openPositions: number | null): void {
+  tickEnd(): void {
     const now = Date.now();
     this.lastActivityAt = now;
     this.lastTickAt = now;
     this.ticks += 1;
-    if (openPositions !== null) this.openPositions = openPositions;
   }
 
   /** An error is still progress: the loop caught it and will reschedule, so stamp activity. */
@@ -63,10 +63,10 @@ export class Health {
       mode: this.mode,
       txMode: this.txMode,
       paused: this.paused,
+      products: this.products,
       uptimeSec: Math.floor((now - this.startedAt) / 1000),
       lastTickAt: this.lastTickAt ? new Date(this.lastTickAt).toISOString() : null,
       ticks: this.ticks,
-      openPositions: this.openPositions,
       lastError: this.lastError,
     };
   }

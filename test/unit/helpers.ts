@@ -1,14 +1,13 @@
 import type {Address, PublicClient} from "viem";
 import {vi} from "vitest";
 import type {Config} from "../../src/config.js";
+import {PRODUCT_IDS} from "../../src/products.js";
 
 // Explicit valid 20-byte addresses (kept simple so intent reads at the call site).
 export const ARB = "0x000000000000000000000000000000000000dEaD" as Address;
 export const KEEPER = "0x0000000000000000000000000000000000000001" as Address;
 export const BENEFICIARY = "0x0000000000000000000000000000000000000002" as Address;
 export const RECEIVER = "0x000000000000000000000000000000000000bEEF" as Address;
-
-const ONE = 10n ** 18n;
 
 /** A complete, valid Config in safe dry-run defaults; override only what a test cares about. */
 export function makeConfig(over: Partial<Config> = {}): Config {
@@ -17,16 +16,16 @@ export function makeConfig(over: Partial<Config> = {}): Config {
     txMode: "dry-run",
     paused: false,
     privateKey: undefined,
-    arbitrageAddress: undefined,
-    maxTxSpendVusd: 10_000n * ONE,
-    entrySlippageBps: 50,
+    products: [...PRODUCT_IDS],
+    arbitrageAddresses: {},
+    slippageBps: 50,
     minProfitBps: 0,
-    gasUnitsPerRoundTrip: 810_000,
-    bufferBps: 30,
+    tipBps: 0,
+    gasUnits: 1_000_000,
     maxGasPriceGwei: 40,
-    probeAmounts: [1_000n * ONE],
+    priorityFeeGwei: 0,
+    baseFeeHeadroomBps: 2_500,
     pollIntervalMs: 15_000,
-    settleBatchCap: 20,
     enableAggregators: false,
     oneinchApiKey: undefined,
     lifiApiKey: undefined,
@@ -47,8 +46,7 @@ export function fakePublicClient(
   return {
     readContract: vi.fn(),
     simulateContract: vi.fn(),
-    estimateFeesPerGas: vi.fn(),
-    getGasPrice: vi.fn(),
+    getBlock: vi.fn(),
     waitForTransactionReceipt: vi.fn(),
     writeContract: vi.fn(),
     ...over,

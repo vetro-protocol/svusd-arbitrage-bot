@@ -1,4 +1,4 @@
-# Render blueprint for the sVUSD arbitrage keeper.
+# Render blueprint for the Vetro arbitrage keeper.
 #
 # ONE instance only. The bot signs from a single EOA, so a second instance would
 # broadcast on the same nonce and the two would clobber each other. numInstances is
@@ -6,8 +6,9 @@
 #
 # Secrets (RPC URL, keeper key) are marked sync:false: Render leaves them unset in
 # the blueprint and you fill them in the dashboard, so no key ever lands in git.
-# ARBITRAGE_ADDRESS is also sync:false but optional: it defaults from src/constants.ts
-# and you set it only to override that default. Everything else mirrors .env.example
+# ARBITRAGE_ADDRESS_SVUSD / ARBITRAGE_ADDRESS_SVETBTC are also sync:false but optional: they
+# default from src/constants.ts and you set them only to override those defaults. Both products
+# run in this one service, from the one keeper EOA, one after another. Everything else mirrors .env.example
 # defaults and is safe to commit. Deploys are manual (autoDeploy:false).
 services:
   - type: web
@@ -29,7 +30,11 @@ services:
         sync: false
       - key: PRIVATE_KEY
         sync: false
-      - key: ARBITRAGE_ADDRESS # optional: overrides the src/constants.ts default
+      - key: ARBITRAGE_ADDRESS_SVUSD # optional: overrides the src/constants.ts default
+        sync: false
+      - key: ARBITRAGE_ADDRESS_SVETBTC # optional: overrides the src/constants.ts default
+        sync: false
+      - key: PRODUCTS # optional: comma list, default "svusd,svetbtc"
         sync: false
       # ── Operational toggles: dashboard-owned (sync:false) so a deploy never
       #    reverts a hand-flip. App defaults to dry-run + unpaused when unset. ──
@@ -40,19 +45,18 @@ services:
       # ── Profit / sizing / safety knobs (mirror .env.example) ──
       - key: MIN_PROFIT_BPS
         value: "0"
-      # Gas is priced live (gasPrice * units * ETH/USD); opens pause if it can't be read.
-      - key: GAS_UNITS_PER_ROUND_TRIP
-        value: "810000"
-      - key: BUFFER_BPS
-        value: "30"
+      # Gas is priced live ((base fee + priority fee) * units * ETH price); trades pause if it can't be read.
+      - key: GAS_UNITS
+        value: "1500000"
       - key: MAX_GAS_PRICE_GWEI
         value: "40"
-      - key: MAX_TX_SPEND_VUSD
-        value: "10000"
-      - key: ENTRY_SLIPPAGE_BPS
+      # The contract tips the builder from the profit, so the keeper pays no priority fee by default.
+      - key: PRIORITY_FEE_GWEI
+        value: "0"
+      - key: BASE_FEE_HEADROOM_BPS
+        value: "2500"
+      - key: SLIPPAGE_BPS
         value: "50"
-      - key: PROBE_SIZES_VUSD
-        value: "1000,5000,10000,25000"
       - key: POLL_INTERVAL_MS
         value: "15000"
       - key: ENABLE_AGGREGATORS

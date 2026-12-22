@@ -1,176 +1,322 @@
-// Monitor.evaluate: the profit gate and buffer/floor math, in base units so it stays bit-exact
-// with the contract. Quotes are mocked (router.bestEntry + vault.previewRedeem).
+// Monitor: the profit gate, in base units so it stays bit-exact with the contract. Quotes are mocked.
 
-import {describe, expect, it, vi} from "vitest";
+import {afterEach, describe, expect, it, vi} from "vitest";
 import type {Config} from "../../src/config.js";
-import {type EvaluatedOpportunity, Monitor} from "../../src/monitor.js";
-import type {EntryPlan, EntryRouter} from "../../src/router.js";
+import type {Gateway} from "../../src/gateway.js";
+import {Monitor} from "../../src/monitor.js";
+import {
+  type Product,
+  profitRoute,
+  SVETBTC_PRODUCT,
+  SVUSD_PRODUCT,
+  sellRoute,
+} from "../../src/products.js";
+import type {SwapRouter} from "../../src/router.js";
 import type {StakingVault} from "../../src/stakingVault.js";
-import {fakePublicClient, makeConfig} from "./helpers.js";
+import type {Opportunity} from "../../src/types.js";
+import {ARB, fakePublicClient, makeConfig} from "./helpers.js";
 
-const ONE = 10n ** 18n;
+const USDC = 10n ** 6n;
+const GWEI = 10n ** 9n;
 
-function planWith(sharesOut: bigint): EntryPlan {
-  return {venue: "curve", sharesOut, build: async () => ({}) as never};
+afterEach(() => vi.restoreAllMocks());
+
+function monitorWith(
+  opts: {
+    hasRoute?: boolean;
+    amountOut?: bigint;
+    vaultInstant?: boolean;
+    gatewayInstant?: boolean;
+    config?: Partial<Config>;
+    product?: Product;
+    client?: ReturnType<typeof fakePublicClient>;
+  } = {},
+) {
+  const plan = {venue: "curve", amountOut: 960n, build: vi.fn()};
+  const router = {bestSwap: vi.fn().mockResolvedValue(opts.hasRoute === false ? null : plan)};
+  const vault = {
+    previewDeposit: vi.fn().mockResolvedValue(960_000_000n),
+    previewRedeem: vi.fn().mockResolvedValue(1_000n),
+    canInstantRedeem: vi.fn().mockResolvedValue(opts.vaultInstant ?? true),
+  };
+  const gateway = {
+    previewDeposit: vi.fn().mockResolvedValue(1_000_000_000n),
+    previewRedeem: vi.fn().mockResolvedValue(opts.amountOut ?? 0n),
+    canInstantRedeem: vi.fn().mockResolvedValue(opts.gatewayInstant ?? true),
+  };
+  const monitor = new Monitor(
+    makeConfig(opts.config),
+    opts.product ?? SVUSD_PRODUCT,
+    router as unknown as SwapRouter,
+    vault as unknown as StakingVault,
+    gateway as unknown as Gateway,
+    opts.client ?? fakePublicClient(),
+  );
+  return {monitor, router, vault, gateway};
 }
 
-/** Monitor whose quote returns `sharesOut` shares locking `locked` VUSD (or no route when plan is null). */
-function monitorWith(sharesOut: bigint | null, locked: bigint, config?: Partial<Config>): Monitor {
-  const router = {
-    bestEntry: vi.fn().mockResolvedValue(sharesOut === null ? null : planWith(sharesOut)),
-  } as unknown as EntryRouter;
-  const vault = {previewRedeem: vi.fn().mockResolvedValue(locked)} as unknown as StakingVault;
-  return new Monitor(makeConfig(config), router, vault);
+async function evaluate(amountOut: bigint, minProfitBps: number, gasCost: bigint, tipBps = 0) {
+  const {monitor} = monitorWith({amountOut});
+  return (await monitor.evaluate(
+    "buyAndRedeem",
+    1_000n * USDC,
+    minProfitBps,
+    gasCost,
+    tipBps,
+  )) as Opportunity;
 }
+
+describe("Monitor.canExecute", () => {
+  it.each([
+    [true, true, true],
+    [true, false, false],
+    [false, true, false],
+  ])("vault=%s gateway=%s -> %s", async (vaultInstant, gatewayInstant, want) => {
+    const {monitor} = monitorWith({vaultInstant, gatewayInstant});
+    expect(await monitor.canExecute("buyAndRedeem", ARB)).toBe(want);
+  });
+});
+
+describe("Monitor.canExecute mintAndSell", () => {
+  it("needs no whitelist", async () => {
+    const {monitor} = monitorWith({vaultInstant: false, gatewayInstant: false});
+    expect(await monitor.canExecute("mintAndSell", ARB)).toBe(true);
+  });
+});
+
+describe("Monitor.evaluate mintAndSell", () => {
+  it("chains the Gateway, vault and swap quotes, and sells 0.1 bps fewer shares", async () => {
+    const {monitor, router, vault, gateway} = monitorWith();
+    const o = await monitor.evaluate("mintAndSell", 900n, 30, 1n, 0);
+
+    expect(gateway.previewDeposit).toHaveBeenCalledWith(SVUSD_PRODUCT.underlying.address, 900n);
+    expect(vault.previewDeposit).toHaveBeenCalledWith(1_000_000_000n);
+    expect(router.bestSwap).toHaveBeenCalledWith(sellRoute(SVUSD_PRODUCT), 959_990_400n);
+    expect(o).toMatchObject({direction: "mintAndSell", amountOut: 960n, grossProfit: 60n});
+    expect(o?.netProfit).toBe(59n);
+    expect(o?.profitable).toBe(true);
+  });
+
+  it("returns null when no venue quotes the size", async () => {
+    const {monitor} = monitorWith({hasRoute: false});
+    expect(await monitor.evaluate("mintAndSell", 900n, 30, 0n, 0)).toBeNull();
+  });
+});
 
 describe("Monitor.evaluate", () => {
   it("returns null when no venue quotes the size", async () => {
-    expect(await monitorWith(null, 0n).evaluate(1_000n * ONE, 30)).toBeNull();
+    const {monitor} = monitorWith({hasRoute: false});
+    expect(await monitor.evaluate("buyAndRedeem", 1_000n * USDC, 30, 0n, 0)).toBeNull();
   });
 
-  it("returns null when the redeem locks nothing", async () => {
-    expect(await monitorWith(995n * ONE, 0n).evaluate(1_000n * ONE, 30)).toBeNull();
+  it("chains the swap, vault and Gateway quotes", async () => {
+    const {monitor, vault, gateway} = monitorWith({amountOut: 1_020n * USDC});
+    await monitor.evaluate("buyAndRedeem", 1_000n * USDC, 30, 0n, 0);
+    expect(vault.previewRedeem).toHaveBeenCalledWith(960n);
+    expect(gateway.previewRedeem).toHaveBeenCalledWith(SVUSD_PRODUCT.underlying.address, 1_000n);
   });
 
-  it("returns null when gas is unpriceable (opens paused)", async () => {
-    // Explicit null gas cost means "unpriceable this tick"; even a fat spread yields no opportunity.
-    expect(await monitorWith(995n * ONE, 1_020n * ONE).evaluate(1_000n * ONE, 30, null)).toBeNull();
-  });
-
-  it("computes gross/net/buffer/floor in base units for a profitable size", async () => {
-    // spend 1000, lock 1020, gas 1, bufferBps 30 (=3), minProfitBps 30 (floor 1003)
-    const m = monitorWith(995n * ONE, 1_020n * ONE);
-    const o = (await m.evaluate(1_000n * ONE, 30, 1n * ONE)) as EvaluatedOpportunity;
-    expect(o.grossProfitVusd).toBe(20n * ONE);
-    expect(o.netProfitVusd).toBe(19n * ONE);
-    expect(o.netProfitAfterBufferVusd).toBe(16n * ONE); // 19 - buffer(3)
-    expect(o.contractFloorVusd).toBe(1_003n * ONE); // 1000 + ceilDiv(1000*30, 1e4)
-    expect(o.profitable).toBe(true);
-    expect(o.plan.venue).toBe("curve");
-  });
-
-  it("is not profitable when the buffered net is negative even though the floor is met", async () => {
-    // lock 1003 == floor(1003) so the floor is met; gross 3 - gas 1 - buffer 3 = -1 < 0
-    const m = monitorWith(995n * ONE, 1_003n * ONE);
-    const o = (await m.evaluate(1_000n * ONE, 30, 1n * ONE)) as EvaluatedOpportunity;
-    expect(o.netProfitAfterBufferVusd).toBe(-1n * ONE);
-    expect(o.profitable).toBe(false);
-  });
-
-  it("is not profitable when the locked payout is below the contract floor", async () => {
-    // minProfitBps 1000 -> floor 1100; lock 1020 < 1100 despite a positive buffered net
-    const m = monitorWith(995n * ONE, 1_020n * ONE);
-    const o = (await m.evaluate(1_000n * ONE, 1_000, 1n * ONE)) as EvaluatedOpportunity;
-    expect(o.contractFloorVusd).toBe(1_100n * ONE);
-    expect(o.profitable).toBe(false);
-  });
-
-  it("rounds the bps floor up (ceilDiv), matching the contract", async () => {
-    // 3333 * 7 bps = 2.3331 -> ceil to 3 wei of margin
-    const m = monitorWith(1n, 10n ** 30n);
-    const o = (await m.evaluate(3_333n, 7, 0n)) as EvaluatedOpportunity;
-    expect(o.contractFloorVusd).toBe(3_333n + 3n); // ceilDiv(3333*7, 1e4) = ceil(2.3331) = 3
-  });
-
-  it("accepts locked exactly AT the floor (>= boundary is the sole decider)", async () => {
-    // lock 1003 == floor(1003); buffer 0 and gas 0 leave a clearly positive net, so only the
-    // floor comparison decides. A source `>` instead of `>=` would flip this to false.
-    const m = monitorWith(995n * ONE, 1_003n * ONE, {bufferBps: 0});
-    const o = (await m.evaluate(1_000n * ONE, 30, 0n)) as EvaluatedOpportunity;
-    expect(o.vusdLocked).toBe(o.contractFloorVusd);
-    expect(o.netProfitAfterBufferVusd).toBeGreaterThan(0n);
+  it("computes gross and net profit", async () => {
+    const o = await evaluate(1_020n * USDC, 30, 1n * USDC);
+    expect(o.grossProfit).toBe(20n * USDC);
+    expect(o.grossSpreadBps).toBe(200);
+    expect(o.netProfit).toBe(19n * USDC);
     expect(o.profitable).toBe(true);
   });
 
-  it("reports a genuine below-cost quote as an unprofitable loss", async () => {
-    // lock 990 < spend 1000: negative gross, and below any positive floor
-    const m = monitorWith(995n * ONE, 990n * ONE);
-    const o = (await m.evaluate(1_000n * ONE, 30, 0n)) as EvaluatedOpportunity;
-    expect(o.grossProfitVusd).toBe(-10n * ONE);
+  it("accepts a gross profit exactly at the contract floor", async () => {
+    expect((await evaluate(1_003n * USDC, 30, 0n)).profitable).toBe(true);
+    expect((await evaluate(1_003n * USDC - 1n, 30, 0n)).profitable).toBe(false);
+  });
+
+  it("rounds the floor up, as the contract does", async () => {
+    // 3333 * 7 bps = 2.3331, so the floor is 3
+    const atFloor = monitorWith({amountOut: 3_336n}).monitor;
+    expect((await atFloor.evaluate("buyAndRedeem", 3_333n, 7, 0n, 0))?.profitable).toBe(true);
+    const belowFloor = monitorWith({amountOut: 3_335n}).monitor;
+    expect((await belowFloor.evaluate("buyAndRedeem", 3_333n, 7, 0n, 0))?.profitable).toBe(false);
+  });
+
+  it("is not profitable unless it more than pays for gas", async () => {
+    expect((await evaluate(1_010n * USDC, 30, 10n * USDC)).profitable).toBe(false);
+    expect((await evaluate(1_010n * USDC, 30, 10n * USDC - 1n)).profitable).toBe(true);
+  });
+
+  it("takes the builder's tip out of the net profit", async () => {
+    const o = await evaluate(1_020n * USDC, 30, 1n * USDC, 2_000);
+    expect(o.tip).toBe(4n * USDC);
+    expect(o.netProfit).toBe(15n * USDC);
+    expect(o.profitable).toBe(true);
+  });
+
+  it("is not profitable when the tip and gas take the whole profit", async () => {
+    expect((await evaluate(1_010n * USDC, 30, 5n * USDC, 5_000)).profitable).toBe(false);
+    expect((await evaluate(1_010n * USDC, 30, 5n * USDC - 1n, 5_000)).profitable).toBe(true);
+  });
+
+  it("tips nothing on a loss", async () => {
+    expect((await evaluate(990n * USDC, 0, 0n, 2_000)).tip).toBe(0n);
+  });
+
+  it("reports a loss", async () => {
+    const o = await evaluate(990n * USDC, 0, 0n);
+    expect(o.grossProfit).toBe(-10n * USDC);
     expect(o.profitable).toBe(false);
   });
 });
 
-describe("Monitor.currentGasCostVusd", () => {
-  const router = {bestEntry: vi.fn()} as unknown as EntryRouter;
-  const vault = {} as unknown as StakingVault;
+describe("Monitor.currentGasCost", () => {
   const now = () => BigInt(Math.floor(Date.now() / 1000));
 
-  /** Monitor wired to a client whose fee is `gasPriceWei` and ETH/USD round is (`answer`, `updatedAt`). */
-  function monitorWithGas(
-    gasPriceWei: bigint,
-    answer: bigint,
-    config?: Partial<Config>,
-    updatedAt: bigint = now(),
-  ): Monitor {
+  function gasCost(opts: {
+    gasPrice?: bigint;
+    ethPrice?: bigint;
+    updatedAt?: bigint;
+    product?: Product;
+  }) {
+    const round = [1n, opts.ethPrice ?? 2_000n * 10n ** 8n, 0n, opts.updatedAt ?? now(), 1n];
     const client = fakePublicClient({
-      estimateFeesPerGas: vi.fn().mockResolvedValue({maxFeePerGas: gasPriceWei}),
-      readContract: vi.fn().mockResolvedValue([1n, answer, 0n, updatedAt, 1n]),
+      getBlock: vi.fn().mockResolvedValue({baseFeePerGas: opts.gasPrice ?? GWEI}),
+      readContract: vi.fn().mockResolvedValue(round),
     });
-    return new Monitor(makeConfig(config), router, vault, client);
+    const config = {gasUnits: 1_000_000};
+    return monitorWith({client, config, product: opts.product}).monitor.currentGasCost();
   }
 
-  it("prices gas as gasPrice * units * ETH/USD in VUSD base units", async () => {
-    // 1 gwei * 1,000,000 units = 1e15 wei ETH = 0.001 ETH; at $2000/ETH => 2 VUSD.
-    const m = monitorWithGas(10n ** 9n, 2_000n * 10n ** 8n, {gasUnitsPerRoundTrip: 1_000_000});
-    expect(await m.currentGasCostVusd()).toBe(2n * ONE);
+  it("prices gas in a 6-decimal underlying", async () => {
+    // 1 gwei * 1M units = 0.001 ETH; at 2000 USD/ETH that is 2 USDC
+    expect(await gasCost({})).toBe(2n * USDC);
   });
 
-  it("returns null (opens paused) when there is no client", async () => {
-    expect(await new Monitor(makeConfig(), router, vault).currentGasCostVusd()).toBeNull();
+  it("prices gas in an 8-decimal underlying", async () => {
+    // 0.001 ETH at 0.03 BTC/ETH is 0.00003 BTC
+    expect(await gasCost({ethPrice: 3_000_000n, product: SVETBTC_PRODUCT})).toBe(3_000n);
   });
 
-  it("returns null when the ETH/USD feed returns a non-positive answer", async () => {
-    expect(await monitorWithGas(10n ** 9n, 0n).currentGasCostVusd()).toBeNull();
+  it("prices the base fee, not the max fee", async () => {
+    // 32 gwei is at the cap with headroom, and the keeper pays 32 gwei: 64 USDC
+    expect(await gasCost({gasPrice: 32n * GWEI})).toBe(64n * USDC);
   });
 
-  it("returns null when the gas price is non-positive", async () => {
-    expect(await monitorWithGas(0n, 2_000n * 10n ** 8n).currentGasCostVusd()).toBeNull();
+  it("rounds up", async () => {
+    expect(await gasCost({gasPrice: 1n})).toBe(1n);
   });
 
-  it("returns null when the ETH/USD reading is stale", async () => {
-    const stale = now() - 4n * 3600n; // older than the 3h max age
-    expect(
-      await monitorWithGas(10n ** 9n, 2_000n * 10n ** 8n, {}, stale).currentGasCostVusd(),
-    ).toBeNull();
-  });
-
-  it("returns null when the gas price is above the broadcast cap", async () => {
-    // 50 gwei > maxGasPriceGwei default 40; the executor would skip the broadcast anyway.
-    expect(
-      await monitorWithGas(50n * 10n ** 9n, 2_000n * 10n ** 8n).currentGasCostVusd(),
-    ).toBeNull();
+  it.each([
+    ["the ETH price is not positive", {ethPrice: 0n}],
+    ["the gas price is not positive", {gasPrice: 0n}],
+    ["the ETH price is stale", {updatedAt: now() - 4n * 3600n}],
+    // 33 gwei base fee + 25% headroom is a max fee above the 40 gwei cap
+    ["the max fee is above the broadcast cap", {gasPrice: 33n * GWEI}],
+  ])("returns null when %s", async (_, opts) => {
+    expect(await gasCost(opts)).toBeNull();
   });
 
   it("returns null when a read throws", async () => {
-    const client = fakePublicClient({
-      estimateFeesPerGas: vi.fn().mockRejectedValue(new Error("rpc down")),
-      readContract: vi.fn().mockResolvedValue([1n, 2_000n * 10n ** 8n, 0n, now(), 1n]),
-    });
     vi.spyOn(console, "warn").mockImplementation(() => {});
-    expect(await new Monitor(makeConfig(), router, vault, client).currentGasCostVusd()).toBeNull();
+    const client = fakePublicClient({
+      getBlock: vi.fn().mockRejectedValue(new Error("rpc down")),
+    });
+    expect(await monitorWith({client}).monitor.currentGasCost()).toBeNull();
+  });
+});
+
+describe("Monitor.quoteProfitSwap", () => {
+  it("quotes the underlying to WETH", async () => {
+    const {monitor, router} = monitorWith();
+    await monitor.quoteProfitSwap(5n * USDC);
+    expect(router.bestSwap).toHaveBeenCalledWith(profitRoute(SVUSD_PRODUCT), 5n * USDC);
+    expect(profitRoute(SVUSD_PRODUCT)).toMatchObject({
+      tokenIn: SVUSD_PRODUCT.underlying.address,
+      tokenOut: SVUSD_PRODUCT.weth,
+    });
   });
 });
 
 describe("Monitor.scan", () => {
-  it("drops null probes and sorts by buffered net descending", async () => {
-    const m = monitorWith(1n, 1n, {probeAmounts: [1n, 2n, 3n]});
-    vi.spyOn(m, "evaluate").mockImplementation(async (vusdAmount) => {
-      if (vusdAmount === 2n) return null; // this probe has no route
-      return {vusdAmount, netProfitAfterBufferVusd: vusdAmount * ONE} as EvaluatedOpportunity;
+  it("probes both directions, drops failed probes and sorts by net profit", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const product = {...SVUSD_PRODUCT, probeAmounts: [1n, 2n, 3n]};
+    const {monitor} = monitorWith({product});
+    vi.spyOn(monitor, "evaluate").mockImplementation(async (direction, amountIn) => {
+      if (amountIn === 2n) return null;
+      if (amountIn === 3n) throw new Error("quote failed");
+      const netProfit = direction === "mintAndSell" ? 5n : 4n;
+      return {direction, amountIn, netProfit, grossProfit: 0n} as Opportunity;
     });
-    const out = await m.scan(30);
-    expect(out.map((o) => o.vusdAmount)).toEqual([3n, 1n]); // 2n dropped, 3 before 1
+    const out = await monitor.scan(30, 0n, 0);
+    expect(out.map((o) => [o.direction, o.amountIn])).toEqual([
+      ["mintAndSell", 1n],
+      ["buyAndRedeem", 1n],
+    ]);
+  });
+});
+
+describe("Monitor.scan refinement", () => {
+  // A concave toy curve peaking at 35k USDC with $87.5 of gross profit, as on 5 Dec.
+  const PEAK = 35_000n * USDC;
+  const PEAK_PROFIT = 87_500_000n;
+  const toy = (x: bigint) => x / 200n - (x * x) / 14_000_000_000_000n;
+
+  function scanWith(profit: (x: bigint) => bigint, product: Product = SVUSD_PRODUCT) {
+    const {monitor} = monitorWith({product});
+    const evaluate = vi
+      .spyOn(monitor, "evaluate")
+      .mockImplementation(async (direction, amountIn) => {
+        // Only buyAndRedeem is in profit, as when the staked token trades below its value.
+        const grossProfit = direction === "buyAndRedeem" ? profit(amountIn) : -amountIn / 100n;
+        return {direction, amountIn, grossProfit, netProfit: grossProfit} as Opportunity;
+      });
+    return {opps: monitor.scan(30, 0n, 0), evaluate};
+  }
+
+  it("zooms in on the peak between the probes", async () => {
+    const {opps, evaluate} = scanWith(toy);
+    const [best] = await opps;
+    expect(best.refined).toBe(true);
+    expect(best.grossProfit * 1_000n).toBeGreaterThanOrEqual(PEAK_PROFIT * 999n);
+    const off = best.amountIn > PEAK ? best.amountIn - PEAK : PEAK - best.amountIn;
+    expect(off * 100n).toBeLessThan(PEAK);
+    // 16 probes plus at most 3 rounds of 4, only in the profitable direction
+    expect(evaluate.mock.calls.length).toBeLessThanOrEqual(16 + 12);
   });
 
-  it("catches a throwing probe and still returns the others", async () => {
-    const m = monitorWith(1n, 1n, {probeAmounts: [1n, 2n]});
-    vi.spyOn(console, "warn").mockImplementation(() => {});
-    vi.spyOn(m, "evaluate").mockImplementation(async (vusdAmount) => {
-      if (vusdAmount === 1n) throw new Error("quote failed");
-      return {vusdAmount, netProfitAfterBufferVusd: ONE} as EvaluatedOpportunity;
-    });
-    const out = await m.scan(30);
-    expect(out.map((o) => o.vusdAmount)).toEqual([2n]);
+  it("doubles past the top probe while profit still grows", async () => {
+    const product = {...SVUSD_PRODUCT, probeAmounts: [1_000n, 2_000n, 5_000n].map((x) => x * USDC)};
+    const [best] = await scanWith(toy, product).opps;
+    expect(best.grossProfit * 100n).toBeGreaterThanOrEqual(PEAK_PROFIT * 99n);
+  });
+
+  it("never quotes above maxSize", async () => {
+    const product = {...SVUSD_PRODUCT, maxSize: 300_000n * USDC};
+    const {opps, evaluate} = scanWith((x) => x / 1_000n, product);
+    const [best] = await opps;
+    expect(best.amountIn).toBe(product.maxSize);
+    const sizes = evaluate.mock.calls.map(([, amountIn]) => amountIn);
+    expect(sizes.every((s) => s <= product.maxSize)).toBe(true);
+  });
+
+  it("does not refine when no probe pays for its gas", async () => {
+    const {monitor} = monitorWith();
+    const evaluate = vi
+      .spyOn(monitor, "evaluate")
+      .mockImplementation(async (direction, amountIn) => {
+        // A few cents of gross profit at every size, against a $5 gas cost.
+        return {
+          direction,
+          amountIn,
+          grossProfit: 10_000n,
+          netProfit: 10_000n - 5n * USDC,
+        } as Opportunity;
+      });
+    const opps = await monitor.scan(30, 5n * USDC, 0);
+    expect(opps.some((o) => o.refined)).toBe(false);
+    expect(evaluate).toHaveBeenCalledTimes(2 * SVUSD_PRODUCT.probeAmounts.length);
+  });
+
+  it("does not refine when no size makes a gross profit", async () => {
+    const {opps, evaluate} = scanWith((x) => -x / 100n);
+    expect((await opps).some((o) => o.refined)).toBe(false);
+    expect(evaluate).toHaveBeenCalledTimes(2 * SVUSD_PRODUCT.probeAmounts.length);
   });
 });

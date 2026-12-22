@@ -1,9 +1,9 @@
 import type {Address, Hex} from "viem";
 
 /**
- * DEX aggregator adapters for the entry leg (VUSD -> sVUSD). Each adapter quotes a
+ * DEX aggregator adapters for the swap leg. Each adapter quotes a
  * price and builds swap calldata for an aggregator router, so the bot can source
- * sVUSD from any venue the aggregator indexes, not just the native Curve pool.
+ * shares from any venue the aggregator indexes, not just the native Curve pool.
  *
  * The output shape (target, approveTarget, calldata) matches the contract's SwapParams;
  * the router sets the final minAmountOut from the bot's own fresh-quote floor.
@@ -101,7 +101,7 @@ export class OneInchAdapter implements AggregatorAdapter {
     url.searchParams.set("from", p.receiver);
     url.searchParams.set("receiver", p.receiver);
     url.searchParams.set("slippage", (p.slippageBps / 100).toString());
-    // The taker is a contract with no VUSD until the tx runs, so skip 1inch's balance simulation.
+    // The taker is a contract with no tokens until the tx runs, so skip 1inch's balance simulation.
     url.searchParams.set("disableEstimate", "true");
 
     const res = await fetchWithTimeout(url.toString(), {headers: this.headers()});
