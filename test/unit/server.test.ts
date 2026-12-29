@@ -16,24 +16,14 @@ describe("Health", () => {
     expect(h.snapshot().ok).toBe(false);
   });
 
-  it("tickEnd refreshes the clock, counts ticks, and records open positions", () => {
+  it("tickEnd refreshes the clock and counts ticks", () => {
     const h = new Health("live-bot", "live", false, 1_000);
     vi.advanceTimersByTime(900);
-    h.tickEnd(3);
+    h.tickEnd();
     vi.advanceTimersByTime(900); // 900 since the tick, still inside the 1000 window
     const s = h.snapshot();
     expect(s.ok).toBe(true);
     expect(s.ticks).toBe(1);
-    expect(s.openPositions).toBe(3);
-  });
-
-  it("tickEnd(null) preserves the last known open-position count", () => {
-    const h = new Health("m", "t", false, 1_000);
-    h.tickEnd(5);
-    h.tickEnd(null);
-    const s = h.snapshot();
-    expect(s.openPositions).toBe(5);
-    expect(s.ticks).toBe(2);
   });
 
   it("recordError stamps activity so a caught error still reads as alive", () => {
